@@ -487,6 +487,312 @@ import Testing
         #expect(request.url?.absoluteString.localizedCaseInsensitiveContains("/proxy%2Ftenant/v1/chat/completions") == true)
     }
 
+    @Test func isGeminiLiveModelMatchesLiveAndNativeAudioIdentifiers() {
+        let expectedLive = [
+            "gemini-4-live",
+            "models/gemini-3.8-live",
+            "gemini-3.1-flash-live-preview",
+            "gemini-2.5-flash-native-audio-preview-09-2025",
+            "gemini-4-live-translate",
+            "gemini-3.5-transcribe-live",
+        ]
+        for model in expectedLive {
+            #expect(OpenAIResponsesClient.isGeminiLiveModel(model))
+        }
+
+        let expectedNonLive = [
+            "gemini-2.5-flash",
+            "gemini-3-flash-preview",
+            "gpt-4o",
+            "live-model",
+            "",
+        ]
+        for model in expectedNonLive {
+            #expect(!OpenAIResponsesClient.isGeminiLiveModel(model))
+        }
+    }
+
+    @Test func modelDiscoveryIncludesGeminiGenerateAndBidiGenerateModels() async throws {
+        let payload = Data("""
+        {"models":[
+          {"name":"models/gemini-4-live","supportedGenerationMethods":["bidiGenerateContent"]},
+          {"name":"models/gemini-2.5-flash-native-audio-preview-09-2025","supportedGenerationMethods":["bidiGenerateContent"]},
+          {"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent"]},
+          {"name":"models/embed-only","supportedGenerationMethods":["embedContent"]}
+        ]}
+        """.utf8)
+        let transport = StubHTTPTransport(stubs: [.init(status: 200, data: payload)])
+        let client = OpenAIResponsesClient(
+            apiKey: "test-placeholder-key",
+            baseURLString: "https://generativelanguage.googleapis.com/v1beta",
+            model: "gemini-4-live",
+            transport: transport
+        )
+
+        let models = try await client.fetchAvailableModels()
+        let request = try #require(await transport.firstRequest())
+
+        #expect(request.url?.path == "/v1beta/models")
+        #expect(models == [
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-native-audio-preview-09-2025",
+            "gemini-4-live",
+        ])
+    }
+
+    @Test func geminiLiveRespondAndTestConnectionStreamTextAndImageOverBidiWebSocket() async throws {
+        let image = Data([0x89, 0x50, 0x4E, 0x47])
+        let imageConnection = StubRealtimeWebSocketConnection()
+        let connector = StubRealtimeWebSocketConnector(connections: [imageConnection])
+        let transport = StubHTTPTransport(stubs: [])
+        let client = OpenAIResponsesClient(
+            apiKey: "live-test-key",
+            baseURLString: "https://generativelanguage.googleapis.com/v1beta",
+            model: "gemini-4-live",
+            transport: transport,
+            webSocketConnector: connector
+        )
+
+        async let responseTask = client.respond(
+            instructions: "Be concise.",
+            prompt: "Describe screen",
+            screenshotPNGData: image
+        )
+
+        #expect(await imageConnection.waitUntilSentMessageCount(1))
+        let sentBeforeAck = await imageConnection.sentMessagesSnapshot()
+        #expect(sentBeforeAck.count == 1)
+
+        await imageConnection.enqueue(.text(#"{"setupComplete":{}}"#))
+        #expect(await imageConnection.waitUntilSentMessageCount(2))
+
+        await imageConnection.enqueue(.text(#"{"serverContent":{"modelTurn":{"parts":[{"text":"Hello "}]}}}"#))
+        await imageConnection.enqueue(.text(#"{"serverContent":{"modelTurn":{"parts":[{"text":"world"}]},"turnComplete":true}}"#))
+
+        let response = try await responseTask
+        let connectRequest = try #require(await connector.firstRequest())
+        let connectURL = try #require(connectRequest.url)
+        let connectComponents = try #require(URLComponents(url: connectURL, resolvingAgainstBaseURL: false))
+        let sentMessages = await imageConnection.sentMessagesSnapshot()
+        let setupObject = try jsonObject(from: sentMessages[0])
+        let setup = try #require(setupObject["setup"] as? [String: Any])
+        let generationConfig = try #require(setup["generationConfig"] as? [String: Any])
+        let systemInstruction = try #require(setup["systemInstruction"] as? [String: Any])
+        let systemParts = try #require(systemInstruction["parts"] as? [[String: Any]])
+
+        let clientObject = try jsonObject(from: sentMessages[1])
+        let clientContent = try #require(clientObject["clientContent"] as? [String: Any])
+        let turns = try #require(clientContent["turns"] as? [[String: Any]])
+        let turnParts = try #require(turns.first?["parts"] as? [[String: Any]])
+        let imagePart = try #require(turnParts.first { $0["inlineData"] != nil })
+        let inlineData = try #require(imagePart["inlineData"] as? [String: Any])
+
+        #expect(await transport.requestCount() == 0)
+        #expect(connectURL.scheme == "wss")
+        #expect(connectURL.host == "generativelanguage.googleapis.com")
+        #expect(connectURL.path == "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
+        #expect((connectComponents.queryItems ?? []).filter { $0.name == "key" }.map(\.value) == ["live-test-key"])
+        #expect(setup["model"] as? String == "models/gemini-4-live")
+        #expect(generationConfig["responseModalities"] as? [String] == ["TEXT"])
+        #expect(systemParts.first?["text"] as? String == "Be concise.")
+        #expect(clientContent["turnComplete"] as? Bool == true)
+        #expect(turnParts.contains { $0["text"] as? String == "Describe screen" })
+        #expect(inlineData["mimeType"] as? String == "image/png")
+        #expect(inlineData["data"] as? String == image.base64EncodedString())
+        #expect(response == .init(text: "Hello world", imageWasSent: true))
+        #expect(await imageConnection.closeCount() == 1)
+
+        let textOnlyConnection = StubRealtimeWebSocketConnection(queuedReceives: [
+            .success(.text(#"{"setupComplete":{}}"#)),
+            .success(.text(#"{"serverContent":{"modelTurn":{"parts":[{"text":"OK"}]},"turnComplete":true}}"#)),
+        ])
+        let noImageRespondConnection = StubRealtimeWebSocketConnection(queuedReceives: [
+            .success(.text(#"{"setupComplete":{}}"#)),
+            .success(.text(#"{"serverContent":{"modelTurn":{"parts":[{"text":"Plain reply"}]},"turnComplete":true}}"#)),
+        ])
+        let textOnlyConnector = StubRealtimeWebSocketConnector(connections: [
+            textOnlyConnection,
+            noImageRespondConnection,
+        ])
+        let customRelayClient = OpenAIResponsesClient(
+            apiKey: "live-test-key",
+            baseURLString: "wss://relay.example.com/custom/BidiGenerateContent",
+            model: "gemini-4-live",
+            transport: transport,
+            webSocketConnector: textOnlyConnector
+        )
+
+        let connectionCheckText = try await customRelayClient.testConnection()
+        let customRequest = try #require(await textOnlyConnector.firstRequest())
+        let customURL = try #require(customRequest.url)
+        let customComponents = try #require(URLComponents(url: customURL, resolvingAgainstBaseURL: false))
+        let customClientMessages = await textOnlyConnection.sentMessagesSnapshot()
+        let customClientObject = try jsonObject(from: customClientMessages[1])
+        let customClientContent = try #require(customClientObject["clientContent"] as? [String: Any])
+        let customTurns = try #require(customClientContent["turns"] as? [[String: Any]])
+        let customParts = try #require(customTurns.first?["parts"] as? [[String: Any]])
+
+        #expect(customURL.scheme == "wss")
+        #expect(customURL.host == "relay.example.com")
+        #expect(customURL.path == "/custom/BidiGenerateContent")
+        #expect((customComponents.queryItems ?? []).filter { $0.name == "key" }.map(\.value) == ["live-test-key"])
+        #expect(connectionCheckText == "OK")
+        #expect(customParts.count == 1)
+        #expect(customParts.first?["text"] as? String == "Reply with: OK")
+        #expect(await textOnlyConnection.closeCount() == 1)
+
+        let textOnlyResponse = try await customRelayClient.respond(
+            instructions: "System",
+            prompt: "Text only",
+            screenshotPNGData: nil
+        )
+        let noImageClientMessages = await noImageRespondConnection.sentMessagesSnapshot()
+        let noImageClientObject = try jsonObject(from: noImageClientMessages[1])
+        let noImageClientContent = try #require(noImageClientObject["clientContent"] as? [String: Any])
+        let noImageTurns = try #require(noImageClientContent["turns"] as? [[String: Any]])
+        let noImageParts = try #require(noImageTurns.first?["parts"] as? [[String: Any]])
+
+        #expect(noImageParts.count == 1)
+        #expect(noImageParts.first?["inlineData"] == nil)
+        #expect(textOnlyResponse == .init(text: "Plain reply", imageWasSent: false))
+        #expect(await noImageRespondConnection.closeCount() == 1)
+    }
+
+    @Test func geminiNativeAudioModelRequestsAudioModalityAndDecodesOutputTranscription() async throws {
+        let connection = StubRealtimeWebSocketConnection(queuedReceives: [
+            .success(.text(#"{"setupComplete":true}"#)),
+            .success(.text(#"{"serverContent":{"outputTranscription":{"text":"Transcribed "}}}"#)),
+            .success(.text(#"{"serverContent":{"outputTranscription":{"text":"reply"},"turnComplete":true}}"#)),
+        ])
+        let connector = StubRealtimeWebSocketConnector(connections: [connection])
+        let client = OpenAIResponsesClient(
+            apiKey: "live-test-key",
+            baseURLString: "https://generativelanguage.googleapis.com/v1beta",
+            model: "gemini-2.5-flash-native-audio-preview-09-2025",
+            transport: StubHTTPTransport(stubs: []),
+            webSocketConnector: connector
+        )
+
+        let response = try await client.respond(instructions: "Speak clearly.", prompt: "Say hi", screenshotPNGData: nil)
+        let sentMessages = await connection.sentMessagesSnapshot()
+        let setupObject = try jsonObject(from: sentMessages[0])
+        let setup = try #require(setupObject["setup"] as? [String: Any])
+        let generationConfig = try #require(setup["generationConfig"] as? [String: Any])
+        let transcriptionConfig = try #require(setup["outputAudioTranscription"] as? [String: Any])
+
+        #expect(setup["model"] as? String == "models/gemini-2.5-flash-native-audio-preview-09-2025")
+        #expect(generationConfig["responseModalities"] as? [String] == ["AUDIO"])
+        #expect(transcriptionConfig.isEmpty)
+        #expect(response == .init(text: "Transcribed reply", imageWasSent: false))
+        #expect(await connection.closeCount() == 1)
+    }
+
+    @Test func geminiLiveCorrectSendsAudioWAVInlineDataAndDecodesJSONOutput() async throws {
+        let audioWAV = Data([0x52, 0x49, 0x46, 0x46])
+        let connection = StubRealtimeWebSocketConnection(queuedReceives: [
+            .success(.text(#"{"setupComplete":{}}"#)),
+            .success(.text(#"{"serverContent":{"modelTurn":{"parts":[{"text":"{\"correctedOriginal\":\"Hello there\",\"correctedTranslation\":\"你好\"}"}]},"turnComplete":true}}"#)),
+        ])
+        let connector = StubRealtimeWebSocketConnector(connections: [connection])
+        let client = OpenAIResponsesClient(
+            apiKey: "live-test-key",
+            baseURLString: "https://generativelanguage.googleapis.com/v1beta",
+            model: "gemini-4-live",
+            transport: StubHTTPTransport(stubs: []),
+            webSocketConnector: connector
+        )
+
+        let output = try await client.correct(
+            prompt: CorrectionPrompt(instructions: "Return JSON.", userContent: "Draft line", mode: .audio),
+            audioWAVData: audioWAV
+        )
+        let sentMessages = await connection.sentMessagesSnapshot()
+        let clientObject = try jsonObject(from: sentMessages[1])
+        let clientContent = try #require(clientObject["clientContent"] as? [String: Any])
+        let turns = try #require(clientContent["turns"] as? [[String: Any]])
+        let parts = try #require(turns.first?["parts"] as? [[String: Any]])
+        let audioPart = try #require(parts.first { $0["inlineData"] != nil })
+        let inlineData = try #require(audioPart["inlineData"] as? [String: Any])
+
+        #expect(parts.contains { $0["text"] as? String == "Draft line" })
+        #expect(inlineData["mimeType"] as? String == "audio/wav")
+        #expect(inlineData["data"] as? String == audioWAV.base64EncodedString())
+        #expect(output == CorrectionProviderOutput(correctedOriginal: "Hello there", correctedTranslation: "你好"))
+        #expect(await connection.closeCount() == 1)
+    }
+
+    @Test func geminiLiveErrorsRedactAPIKeyFromServerFramesAndTransportFailures() async {
+        let secret = "live-secret-key"
+
+        let errorFrameConnection = StubRealtimeWebSocketConnection(queuedReceives: [
+            .success(.text(#"{"error":{"code":403,"message":"Rejected key live-secret-key","status":"PERMISSION_DENIED"}}"#)),
+        ])
+        let errorFrameClient = OpenAIResponsesClient(
+            apiKey: secret,
+            baseURLString: "https://generativelanguage.googleapis.com/v1beta",
+            model: "gemini-4-live",
+            transport: StubHTTPTransport(stubs: []),
+            webSocketConnector: StubRealtimeWebSocketConnector(connections: [errorFrameConnection])
+        )
+
+        do {
+            _ = try await errorFrameClient.respond(instructions: "System", prompt: "Hi", screenshotPNGData: nil)
+            Issue.record("Expected HTTP 403 error from server error frame")
+        } catch let error as OpenAIResponsesClient.ClientError {
+            guard case .http(let status, let message) = error else {
+                Issue.record("Expected http error, got \(error)")
+                return
+            }
+            #expect(status == 403)
+            #expect(message.contains("[redacted]"))
+            #expect(!message.contains(secret))
+            #expect(!(error.errorDescription ?? "").contains(secret))
+        } catch {
+            Issue.record("Expected ClientError, got \(error)")
+        }
+        #expect(await errorFrameConnection.closeCount() == 1)
+
+        let connectFailingClient = OpenAIResponsesClient(
+            apiKey: secret,
+            baseURLString: "https://generativelanguage.googleapis.com/v1beta",
+            model: "gemini-4-live",
+            transport: StubHTTPTransport(stubs: []),
+            webSocketConnector: StubRealtimeWebSocketConnector(connections: [])
+        )
+
+        do {
+            _ = try await connectFailingClient.respond(instructions: "System", prompt: "Hi", screenshotPNGData: nil)
+            Issue.record("Expected invalidResponse on WebSocket connect failure")
+        } catch let error as OpenAIResponsesClient.ClientError {
+            #expect(error == .invalidResponse)
+            #expect(!(error.errorDescription ?? "").contains(secret))
+        } catch {
+            Issue.record("Expected ClientError, got \(error)")
+        }
+
+        let receiveFailingConnection = StubRealtimeWebSocketConnection(queuedReceives: [
+            .failure(URLLeakingTransportError("wss://generativelanguage.googleapis.com/ws?key=\(secret)")),
+        ])
+        let receiveFailingClient = OpenAIResponsesClient(
+            apiKey: secret,
+            baseURLString: "https://generativelanguage.googleapis.com/v1beta",
+            model: "gemini-4-live",
+            transport: StubHTTPTransport(stubs: []),
+            webSocketConnector: StubRealtimeWebSocketConnector(connections: [receiveFailingConnection])
+        )
+
+        do {
+            _ = try await receiveFailingClient.respond(instructions: "System", prompt: "Hi", screenshotPNGData: nil)
+            Issue.record("Expected invalidResponse on WebSocket receive failure")
+        } catch let error as OpenAIResponsesClient.ClientError {
+            #expect(error == .invalidResponse)
+            #expect(!(error.errorDescription ?? "").contains(secret))
+        } catch {
+            Issue.record("Expected ClientError, got \(error)")
+        }
+        #expect(await receiveFailingConnection.closeCount() == 1)
+    }
+
     private func chatResponse(_ text: String) -> Data {
         Data("{\"choices\":[{\"message\":{\"content\":\"\(text)\"}}]}".utf8)
     }
@@ -494,6 +800,15 @@ import Testing
     private func requestBody(_ request: URLRequest?) throws -> [String: Any] {
         let request = try #require(request)
         let data = try #require(request.httpBody)
+        return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    private func jsonObject(from message: RealtimeSocketMessage) throws -> [String: Any] {
+        guard case .text(let text) = message else {
+            Issue.record("Expected text WebSocket frame")
+            throw OpenAIResponsesClient.ClientError.invalidResponse
+        }
+        let data = Data(text.utf8)
         return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 }
@@ -550,4 +865,99 @@ private struct URLLeakingTransportError: Error, LocalizedError {
     }
 
     var errorDescription: String? { details }
+}
+
+private actor StubRealtimeWebSocketConnector: RealtimeWebSocketConnecting {
+    private let connections: [StubRealtimeWebSocketConnection]
+    private var nextIndex = 0
+    private var requests: [URLRequest] = []
+
+    init(connections: [StubRealtimeWebSocketConnection]) {
+        self.connections = connections
+    }
+
+    func connect(request: URLRequest) async throws -> any RealtimeWebSocketConnection {
+        requests.append(request)
+        guard nextIndex < connections.count else {
+            throw URLLeakingTransportError(request.url?.absoluteString ?? "missing-url")
+        }
+        let connection = connections[nextIndex]
+        nextIndex += 1
+        return connection
+    }
+
+    func firstRequest() -> URLRequest? { requests.first }
+}
+
+private actor StubRealtimeWebSocketConnection: RealtimeWebSocketConnection {
+    private var queuedReceives: [Result<RealtimeSocketMessage, Error>]
+    private var sentMessages: [RealtimeSocketMessage] = []
+    private var receiveWaiter: CheckedContinuation<RealtimeSocketMessage, Error>?
+    private var sentCountWaiters: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+    private var closed = false
+    private var closes = 0
+
+    init(queuedReceives: [Result<RealtimeSocketMessage, Error>] = []) {
+        self.queuedReceives = queuedReceives
+    }
+
+    func send(_ message: RealtimeSocketMessage) async throws {
+        guard !closed else { throw RealtimeTransportError.closed }
+        sentMessages.append(message)
+        let count = sentMessages.count
+        var remaining: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+        for waiter in sentCountWaiters {
+            if count >= waiter.target {
+                waiter.continuation.resume()
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        sentCountWaiters = remaining
+    }
+
+    func receive() async throws -> RealtimeSocketMessage {
+        if !queuedReceives.isEmpty {
+            return try queuedReceives.removeFirst().get()
+        }
+        guard !closed else { throw RealtimeTransportError.closed }
+        return try await withCheckedThrowingContinuation { receiveWaiter = $0 }
+    }
+
+    func enqueue(_ message: RealtimeSocketMessage) {
+        guard !closed else { return }
+        if let receiveWaiter {
+            self.receiveWaiter = nil
+            receiveWaiter.resume(returning: message)
+        } else {
+            queuedReceives.append(.success(message))
+        }
+    }
+
+    func close() async {
+        guard !closed else { return }
+        closed = true
+        closes += 1
+        if let receiveWaiter {
+            self.receiveWaiter = nil
+            receiveWaiter.resume(throwing: RealtimeTransportError.closed)
+        }
+        let waiters = sentCountWaiters
+        sentCountWaiters.removeAll()
+        for waiter in waiters {
+            waiter.continuation.resume()
+        }
+    }
+
+    func waitUntilSentMessageCount(_ target: Int) async -> Bool {
+        if sentMessages.count >= target { return true }
+        guard !closed else { return false }
+        await withCheckedContinuation { continuation in
+            sentCountWaiters.append((target: target, continuation: continuation))
+        }
+        return sentMessages.count >= target
+    }
+
+    func sentMessagesSnapshot() -> [RealtimeSocketMessage] { sentMessages }
+    func closeCount() -> Int { closes }
 }

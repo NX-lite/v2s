@@ -434,7 +434,20 @@ enum GeminiRealtimeCodec {
     }
 
     private static func validModel(_ model: String) -> Bool {
-        model == defaultModel
+        guard model.hasPrefix("models/gemini-") else { return false }
+        let remainder = model.dropFirst("models/".count)
+        let bytes = remainder.utf8
+        guard (1...128).contains(bytes.count),
+              bytes.allSatisfy({ byte in
+                  (0x41...0x5A).contains(byte) ||
+                      (0x61...0x7A).contains(byte) ||
+                      (0x30...0x39).contains(byte) ||
+                      byte == 0x2E || byte == 0x2D || byte == 0x5F
+              }) else {
+            return false
+        }
+        let lowercased = model.lowercased()
+        return lowercased.contains("-live") || lowercased.contains("native-audio")
     }
 
     private static func validAlias(_ alias: String) -> Bool {

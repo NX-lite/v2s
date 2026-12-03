@@ -41,17 +41,26 @@ struct OpenAIResponsesClient: Sendable {
     let baseURLString: String
     let model: String
     let transport: any HTTPTransport
+    let webSocketConnector: any RealtimeWebSocketConnecting
 
     init(
         apiKey: String,
         baseURLString: String,
         model: String,
-        transport: any HTTPTransport = URLSessionHTTPTransport()
+        transport: any HTTPTransport = URLSessionHTTPTransport(),
+        webSocketConnector: any RealtimeWebSocketConnecting = URLSessionRealtimeWebSocketConnector()
     ) {
         self.apiKey = apiKey
         self.baseURLString = baseURLString
         self.model = model
         self.transport = transport
+        self.webSocketConnector = webSocketConnector
+    }
+
+    static func isGeminiLiveModel(_ model: String) -> Bool {
+        let normalized = strippedGeminiModelIdentifier(model).lowercased()
+        return normalized.hasPrefix("gemini-")
+            && (normalized.contains("-live") || normalized.contains("native-audio"))
     }
 
     func fetchAvailableModels() async throws -> [String] {
@@ -81,6 +90,15 @@ struct OpenAIResponsesClient: Sendable {
             return try await respondGemini(
                 url: url,
                 apiKey: configuration.apiKey,
+                instructions: instructions,
+                prompt: prompt,
+                screenshotPNGData: screenshotPNGData
+            )
+        case .geminiLive(let url):
+            return try await respondGeminiLive(
+                url: url,
+                apiKey: configuration.apiKey,
+                model: configuration.model,
                 instructions: instructions,
                 prompt: prompt,
                 screenshotPNGData: screenshotPNGData
@@ -119,6 +137,16 @@ struct OpenAIResponsesClient: Sendable {
                 screenshotPNGData: nil,
                 audioWAVData: requestAudioWAVData
             )
+        case .geminiLive(let url):
+            response = try await respondGeminiLive(
+                url: url,
+                apiKey: configuration.apiKey,
+                model: configuration.model,
+                instructions: prompt.instructions,
+                prompt: prompt.userContent,
+                screenshotPNGData: nil,
+                audioWAVData: requestAudioWAVData
+            )
         case .openAI(let endpoint):
             response = try await respondOpenAI(
                 endpoint: endpoint,
@@ -136,6 +164,17 @@ struct OpenAIResponsesClient: Sendable {
     private var isGeminiProvider: Bool {
         guard let host = Self.baseComponents(from: baseURLString)?.host else { return false }
         return host.caseInsensitiveCompare("generativelanguage.googleapis.com") == .orderedSame
+    }
+
+    private var isDirectBidiWebSocketBaseURL: Bool {
+        guard let components = Self.webSocketBaseComponents(from: baseURLString),
+              let scheme = components.scheme?.lowercased() else {
+            return false
+        }
+        if ["ws", "wss"].contains(scheme) {
+            return true
+        }
+        return components.percentEncodedPath.hasSuffix("BidiGenerateContent")
     }
 
     private func validatedAPIKey() throws -> String {
@@ -235,6 +274,141 @@ struct OpenAIResponsesClient: Sendable {
         return Response(text: text, imageWasSent: screenshotPNGData != nil)
     }
 
+    private func respondGeminiLive(
+        url: URL,
+        apiKey: String,
+        model: String,
+        instructions: String,
+        prompt: String,
+        screenshotPNGData: Data?,
+        audioWAVData: Data? = nil
+    ) async throws -> Response {
+        let sentMedia: SentMediaKind = audioWAVData == nil ? (screenshotPNGData == nil ? .none : .image) : .audio
+        let mediaValues = Self.encodedMediaValues([screenshotPNGData, audioWAVData])
+
+        let setupText = try Self.geminiLiveSetupMessage(model: model, instructions: instructions)
+        let clientContentText = try Self.geminiLiveClientContentMessage(
+            prompt: prompt,
+            screenshotPNGData: screenshotPNGData,
+            audioWAVData: audioWAVData
+        )
+
+        let connection: any RealtimeWebSocketConnection
+        do {
+            connection = try await webSocketConnector.connect(request: URLRequest(url: url))
+        } catch {
+            throw ClientError.invalidResponse
+        }
+
+        do {
+            try await sendGeminiLiveMessage(setupText, over: connection)
+
+            while true {
+                guard let serverMessage = try await receiveGeminiLiveMessage(from: connection) else {
+                    continue
+                }
+                if let serverError = serverMessage.error {
+                    throw Self.geminiLiveError(
+                        from: serverError,
+                        apiKey: apiKey,
+                        sentMedia: sentMedia,
+                        sensitiveMediaValues: mediaValues
+                    )
+                }
+                if serverMessage.goAway != nil {
+                    throw ClientError.invalidResponse
+                }
+                if serverMessage.setupComplete != nil {
+                    break
+                }
+            }
+
+            try await sendGeminiLiveMessage(clientContentText, over: connection)
+
+            var modelTurnText = ""
+            var transcriptionText = ""
+            while true {
+                guard let serverMessage = try await receiveGeminiLiveMessage(from: connection) else {
+                    continue
+                }
+                if let serverError = serverMessage.error {
+                    throw Self.geminiLiveError(
+                        from: serverError,
+                        apiKey: apiKey,
+                        sentMedia: sentMedia,
+                        sensitiveMediaValues: mediaValues
+                    )
+                }
+                if let serverContent = serverMessage.serverContent {
+                    if let parts = serverContent.modelTurn?.parts {
+                        let chunk = parts.compactMap(\.text).filter { !$0.isEmpty }.joined(separator: "\n")
+                        if !chunk.isEmpty {
+                            modelTurnText += chunk
+                        }
+                    }
+                    if let transcriptChunk = serverContent.outputTranscription?.text, !transcriptChunk.isEmpty {
+                        transcriptionText += transcriptChunk
+                    }
+                    if serverContent.turnComplete == true {
+                        break
+                    }
+                }
+                if serverMessage.goAway != nil {
+                    throw ClientError.invalidResponse
+                }
+            }
+
+            await connection.close()
+
+            let trimmedModelTurn = modelTurnText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedTranscription = transcriptionText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = trimmedModelTurn.isEmpty ? trimmedTranscription : trimmedModelTurn
+            guard !text.isEmpty else {
+                throw ClientError.invalidResponse
+            }
+            return Response(text: text, imageWasSent: screenshotPNGData != nil)
+        } catch {
+            await connection.close()
+            throw error
+        }
+    }
+
+    private func sendGeminiLiveMessage(
+        _ text: String,
+        over connection: any RealtimeWebSocketConnection
+    ) async throws {
+        do {
+            try await connection.send(.text(text))
+        } catch {
+            throw ClientError.invalidResponse
+        }
+    }
+
+    private func receiveGeminiLiveMessage(
+        from connection: any RealtimeWebSocketConnection
+    ) async throws -> GeminiLiveServerMessage? {
+        let message: RealtimeSocketMessage
+        do {
+            message = try await connection.receive()
+        } catch {
+            throw ClientError.invalidResponse
+        }
+        let data: Data
+        switch message {
+        case .text(let text):
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return nil
+            }
+            data = Data(text.utf8)
+        case .binary(let rawData):
+            if rawData.isEmpty {
+                return nil
+            }
+            data = rawData
+        }
+        return try Self.decode(GeminiLiveServerMessage.self, from: data)
+    }
+
     private func fetchOpenAIModels(apiKey: String) async throws -> [String] {
         let url = try openAIModelsURL()
         var request = URLRequest(url: url)
@@ -252,8 +426,10 @@ struct OpenAIResponsesClient: Sendable {
         let data = try await successfulData(for: request, apiKey: apiKey)
         let payload = try Self.decode(GeminiModelsPayload.self, from: data)
         return Array(Set(payload.models.compactMap { item in
-            guard item.supportedGenerationMethods.contains("generateContent") else { return nil }
-            return item.name.hasPrefix("models/") ? String(item.name.dropFirst("models/".count)) : item.name
+            let supportsGeneration = item.supportedGenerationMethods.contains("generateContent")
+                || item.supportedGenerationMethods.contains("bidiGenerateContent")
+            guard supportsGeneration else { return nil }
+            return Self.strippedGeminiModelIdentifier(item.name)
         })).sorted()
     }
 
@@ -348,13 +524,7 @@ struct OpenAIResponsesClient: Sendable {
                 apiKey: apiKey,
                 sensitiveMediaValues: sensitiveMediaValues
             ) ?? "HTTP \(response.statusCode)"
-            if sentMedia == .image && Self.isImageCapabilityRejection(status: response.statusCode, message: message) {
-                throw ClientError.imageUnsupported(message: message)
-            }
-            if sentMedia == .audio && Self.isAudioCapabilityRejection(status: response.statusCode, message: message) {
-                throw ClientError.audioUnsupported(message: message)
-            }
-            throw ClientError.http(status: response.statusCode, message: message)
+            throw Self.capabilityOrHTTPError(status: response.statusCode, message: message, sentMedia: sentMedia)
         }
         return data
     }
@@ -362,6 +532,7 @@ struct OpenAIResponsesClient: Sendable {
     private enum RequestEndpoint {
         case openAI(OpenAIEndpoint)
         case gemini(URL)
+        case geminiLive(URL)
     }
 
     private enum SentMediaKind {
@@ -384,6 +555,13 @@ struct OpenAIResponsesClient: Sendable {
     private func validatedRequestConfiguration() throws -> (apiKey: String, model: String, endpoint: RequestEndpoint) {
         let key = try validatedAPIKey()
         let resolvedModel = try validatedModel()
+        if isDirectBidiWebSocketBaseURL || (isGeminiProvider && Self.isGeminiLiveModel(resolvedModel)) {
+            return (
+                apiKey: key,
+                model: resolvedModel,
+                endpoint: .geminiLive(try geminiBidiGenerateContentURL(apiKey: key))
+            )
+        }
         if isGeminiProvider {
             return (
                 apiKey: key,
@@ -463,6 +641,29 @@ struct OpenAIResponsesClient: Sendable {
         return try Self.requiredURL(components)
     }
 
+    private func geminiBidiGenerateContentURL(apiKey: String) throws -> URL {
+        guard var components = Self.webSocketBaseComponents(from: baseURLString) else {
+            throw ClientError.invalidRequest
+        }
+        switch components.scheme?.lowercased() {
+        case "https":
+            components.scheme = "wss"
+        case "http":
+            components.scheme = "ws"
+        case "ws", "wss":
+            break
+        default:
+            throw ClientError.invalidRequest
+        }
+        if !components.percentEncodedPath.hasSuffix("BidiGenerateContent") {
+            let segments = components.percentEncodedPath.split(separator: "/").map(String.init)
+            let version = segments.contains("v1alpha") ? "v1alpha" : "v1beta"
+            components.percentEncodedPath = "/ws/google.ai.generativelanguage.\(version).GenerativeService.BidiGenerateContent"
+        }
+        Self.replaceAPIKey(in: &components, with: apiKey)
+        return try Self.requiredURL(components)
+    }
+
     private static func replaceAPIKey(in components: inout URLComponents, with apiKey: String) {
         let retainedPairs = (components.percentEncodedQuery ?? "").split(separator: "&", omittingEmptySubsequences: false).filter { pair in
             let name = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).first ?? pair
@@ -474,9 +675,20 @@ struct OpenAIResponsesClient: Sendable {
     }
 
     private static func baseComponents(from baseURLString: String) -> URLComponents? {
+        normalizedURLComponents(from: baseURLString, allowedSchemes: ["http", "https"])
+    }
+
+    private static func webSocketBaseComponents(from baseURLString: String) -> URLComponents? {
+        normalizedURLComponents(from: baseURLString, allowedSchemes: ["http", "https", "ws", "wss"])
+    }
+
+    private static func normalizedURLComponents(
+        from baseURLString: String,
+        allowedSchemes: Set<String>
+    ) -> URLComponents? {
         let source = baseURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !source.isEmpty, var components = URLComponents(string: source),
-              let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let scheme = components.scheme?.lowercased(), allowedSchemes.contains(scheme),
               components.host?.isEmpty == false else {
             return nil
         }
@@ -485,6 +697,18 @@ struct OpenAIResponsesClient: Sendable {
         components.percentEncodedPath = normalizedPath
         components.fragment = nil
         return components
+    }
+
+    private static func strippedGeminiModelIdentifier(_ model: String) -> String {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("models/") {
+            return String(trimmed.dropFirst("models/".count))
+        }
+        return trimmed
+    }
+
+    private static func normalizedGeminiModelName(_ model: String) -> String {
+        "models/\(strippedGeminiModelIdentifier(model))"
     }
 
     private static func requiredBaseComponents(from baseURLString: String) throws -> URLComponents {
@@ -593,6 +817,83 @@ struct OpenAIResponsesClient: Sendable {
         return ["audio", "speech", "voice", "input_audio", "inline_data", "multimodal", "multi-modal"].contains {
             lowercased.contains($0)
         }
+    }
+
+    private static func capabilityOrHTTPError(
+        status: Int,
+        message: String,
+        sentMedia: SentMediaKind
+    ) -> ClientError {
+        if sentMedia == .image && isImageCapabilityRejection(status: status, message: message) {
+            return .imageUnsupported(message: message)
+        }
+        if sentMedia == .audio && isAudioCapabilityRejection(status: status, message: message) {
+            return .audioUnsupported(message: message)
+        }
+        return .http(status: status, message: message)
+    }
+
+    private static func geminiLiveSetupMessage(model: String, instructions: String) throws -> String {
+        let isNativeAudio = model.lowercased().contains("native-audio")
+        let trimmedInstructions = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        let setup = GeminiLiveSetupEnvelope.Setup(
+            model: normalizedGeminiModelName(model),
+            generationConfig: .init(responseModalities: [isNativeAudio ? "AUDIO" : "TEXT"]),
+            outputAudioTranscription: isNativeAudio ? [:] : nil,
+            systemInstruction: trimmedInstructions.isEmpty
+                ? nil
+                : .init(parts: [.init(text: instructions)])
+        )
+        return try encodeJSONText(GeminiLiveSetupEnvelope(setup: setup))
+    }
+
+    private static func geminiLiveClientContentMessage(
+        prompt: String,
+        screenshotPNGData: Data?,
+        audioWAVData: Data?
+    ) throws -> String {
+        var parts = [GeminiLiveClientContentEnvelope.ClientContent.Part(text: prompt)]
+        if let screenshotPNGData {
+            parts.append(.init(inlineData: .init(mimeType: "image/png", data: screenshotPNGData.base64EncodedString())))
+        }
+        if let audioWAVData {
+            parts.append(.init(inlineData: .init(mimeType: "audio/wav", data: audioWAVData.base64EncodedString())))
+        }
+        let envelope = GeminiLiveClientContentEnvelope(
+            clientContent: .init(
+                turns: [.init(role: "user", parts: parts)],
+                turnComplete: true
+            )
+        )
+        return try encodeJSONText(envelope)
+    }
+
+    private static func encodeJSONText<Body: Encodable>(_ body: Body) throws -> String {
+        let data: Data
+        do {
+            data = try JSONEncoder().encode(body)
+        } catch {
+            throw ClientError.invalidRequest
+        }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw ClientError.invalidRequest
+        }
+        return text
+    }
+
+    private static func geminiLiveError(
+        from serverError: GeminiLiveServerMessage.ServerError,
+        apiKey: String,
+        sentMedia: SentMediaKind,
+        sensitiveMediaValues: [String]
+    ) -> ClientError {
+        let statusCode = serverError.code ?? 400
+        let rawMessage = serverError.message ?? serverError.status
+        guard let rawMessage, !rawMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .invalidResponse
+        }
+        let message = sanitize(rawMessage, apiKey: apiKey, sensitiveMediaValues: sensitiveMediaValues)
+        return capabilityOrHTTPError(status: statusCode, message: message, sentMedia: sentMedia)
     }
 }
 
@@ -779,4 +1080,107 @@ private struct GeminiModelsPayload: Decodable {
 private struct ProviderErrorPayload: Decodable {
     struct ProviderError: Decodable { let message: String?; let status: String? }
     let error: ProviderError
+}
+
+private struct GeminiLiveSetupEnvelope: Encodable {
+    struct Setup: Encodable {
+        struct GenerationConfig: Encodable {
+            let responseModalities: [String]
+        }
+
+        struct SystemInstruction: Encodable {
+            struct Part: Encodable {
+                let text: String
+            }
+
+            let parts: [Part]
+        }
+
+        let model: String
+        let generationConfig: GenerationConfig
+        let outputAudioTranscription: [String: String]?
+        let systemInstruction: SystemInstruction?
+    }
+
+    let setup: Setup
+}
+
+private struct GeminiLiveClientContentEnvelope: Encodable {
+    struct ClientContent: Encodable {
+        struct Turn: Encodable {
+            let role: String
+            let parts: [Part]
+        }
+
+        struct Part: Encodable {
+            struct InlineData: Encodable {
+                let mimeType: String
+                let data: String
+            }
+
+            let text: String?
+            let inlineData: InlineData?
+
+            init(text: String) {
+                self.text = text
+                self.inlineData = nil
+            }
+
+            init(inlineData: InlineData) {
+                self.text = nil
+                self.inlineData = inlineData
+            }
+        }
+
+        let turns: [Turn]
+        let turnComplete: Bool
+    }
+
+    let clientContent: ClientContent
+}
+
+private struct GeminiLiveServerMessage: Decodable {
+    struct PresenceMarker: Decodable {
+        private struct EmptyObject: Decodable {}
+
+        init(from decoder: Decoder) throws {
+            if let single = try? decoder.singleValueContainer(),
+               let flag = try? single.decode(Bool.self) {
+                guard flag else {
+                    throw DecodingError.dataCorruptedError(in: single, debugDescription: "Expected true")
+                }
+                return
+            }
+            _ = try EmptyObject(from: decoder)
+        }
+    }
+
+    struct ServerError: Decodable {
+        let code: Int?
+        let message: String?
+        let status: String?
+    }
+
+    struct ServerContent: Decodable {
+        struct ModelTurn: Decodable {
+            struct Part: Decodable {
+                let text: String?
+            }
+
+            let parts: [Part]?
+        }
+
+        struct Transcription: Decodable {
+            let text: String?
+        }
+
+        let modelTurn: ModelTurn?
+        let outputTranscription: Transcription?
+        let turnComplete: Bool?
+    }
+
+    let setupComplete: PresenceMarker?
+    let goAway: PresenceMarker?
+    let error: ServerError?
+    let serverContent: ServerContent?
 }

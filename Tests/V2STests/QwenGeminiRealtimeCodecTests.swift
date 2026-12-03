@@ -210,6 +210,38 @@ import Testing
         #expect(instructions.contains("corrected transcript"))
     }
 
+    @Test func geminiSetupAcceptsValidLiveModelsAndRejectsInvalidOnes() throws {
+        let validModels = [
+            "models/gemini-4-live",
+            "models/gemini-3.8-live",
+            "models/gemini-3.1-flash-live-preview",
+            "models/gemini-2.5-flash-native-audio-preview-09-2025",
+        ]
+        for model in validModels {
+            let setup = try #require(jsonObject(GeminiRealtimeCodec.setup(
+                sourceAlias: "audio-1", sourceRole: .microphone, model: model
+            )))
+            let body = try #require(setup["setup"] as? [String: Any])
+            #expect(body["model"] as? String == model)
+        }
+
+        let invalidModels = [
+            "models/gemini-2.5-flash",
+            "gemini-4-live",
+            "models/gemini-4-live/extra",
+            "models/gemini-4-live\n",
+            "models/gemini-4-live ",
+            "models/qwen-live",
+        ]
+        for model in invalidModels {
+            #expect(throws: RealtimeCodecError.unsupportedMessage) {
+                try GeminiRealtimeCodec.setup(
+                    sourceAlias: "audio-1", sourceRole: .microphone, model: model
+                )
+            }
+        }
+    }
+
     @Test func geminiAudioAndJPEGUseRealtimeInputBlobs() throws {
         let chunk = audioChunk(bytes: [0x11, 0x22])
         let audioMessage = try #require(jsonObject(GeminiRealtimeCodec.audio(
