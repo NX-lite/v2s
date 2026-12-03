@@ -141,8 +141,9 @@ final class OverlayWindowController {
 
     private func configurePanel(_ panel: OverlayPanel, acceptsInput: Bool, level: NSWindow.Level) {
         panel.isReleasedWhenClosed = false
-        panel.level = level
+        // Setting isFloatingPanel resets level to .floating in AppKit, so assign level afterward.
         panel.isFloatingPanel = true
+        panel.level = level
         panel.tabbingMode = .disallowed
         panel.backgroundColor = .clear
         panel.isOpaque = false
@@ -171,6 +172,10 @@ final class OverlayWindowController {
 #if DEBUG
     var panelSharingTypesForTesting: [NSWindow.SharingType] {
         allPanels.map(\.sharingType)
+    }
+
+    var panelLevelsForTesting: [NSWindow.Level] {
+        allPanels.map(\.level)
     }
 
     var overlayContentAcceptsInputForTesting: Bool {
@@ -950,11 +955,12 @@ final class OverlayWindowController {
             ? NSWindow.Level(rawValue: contentLevel.rawValue + 1)
             : .normal
 
-        panel.level = contentLevel
+        // Setting isFloatingPanel resets level to .floating in AppKit, so assign levels afterward.
         panel.isFloatingPanel = useHighLevel
+        panel.level = contentLevel
         for child in childPanels {
-            child.level = controlLevel
             child.isFloatingPanel = useHighLevel
+            child.level = controlLevel
         }
 
         if panelsShown, genieAnimator.phase == .idle, presentationChanged {

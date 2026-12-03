@@ -22,8 +22,8 @@ private struct SessionStartupFailure: Error, AppLocalizableError {
 }
 
 private enum AppBuildInfo {
-    static let marketingVersion = "0.3.39"
-    static let buildNumber = "43"
+    static let marketingVersion = "0.3.40"
+    static let buildNumber = "44"
     static let repositoryURLString = "https://github.com/NX-lite/v2s"
     static let repositoryURL = URL(string: repositoryURLString)
 }

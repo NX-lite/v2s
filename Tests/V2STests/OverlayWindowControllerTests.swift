@@ -421,6 +421,33 @@ import Testing
         }
     }
 
+    @Test func highLevelPanelsPreserveScreenSaverWindowLevels() async {
+        let settingsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("v2s-overlay-window-levels-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: settingsURL) }
+
+        let model = AppModel(
+            settingsStore: SettingsStore(fileURL: settingsURL),
+            sourceCatalogService: TestSourceCatalogService()
+        )
+        let controller = OverlayWindowController(model: model, showTranscript: {})
+        let controlLevel = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
+
+        #expect(controller.panelLevelsForTesting == [.screenSaver, controlLevel, controlLevel])
+
+        model.showOverlayPreview()
+        await drainMainQueue()
+        #expect(controller.panelLevelsForTesting == [.screenSaver, controlLevel, controlLevel])
+
+        model.updateOverlayStyle { $0.attachToSource = true }
+        controller.refreshAttachToSourcePresentationForTesting()
+        #expect(controller.panelLevelsForTesting == [.normal, .normal, .normal])
+
+        model.updateOverlayStyle { $0.attachToSource = false }
+        controller.refreshAttachToSourcePresentationForTesting()
+        #expect(controller.panelLevelsForTesting == [.screenSaver, controlLevel, controlLevel])
+    }
+
     private func drainMainQueue() async {
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async {
