@@ -9,50 +9,31 @@ final class OverlayWindowController {
     private let showTranscript: () -> Void
     private let interactionState = OverlayInteractionState()
     private let panel: OverlayPanel
-    private let controlsChromePanel: OverlayPanel
+    private let leftControlsPanel: OverlayPanel
     private let scrollbarPanel: OverlayPanel
-    private let moveButtonPanel: OverlayPanel
-    private let assistantFollowUpButtonPanel: OverlayPanel
-    private let assistantAskButtonPanel: OverlayPanel
-    private let closeButtonPanel: OverlayPanel
-    private let resizeButtonPanel: OverlayPanel
-    private let resetSizeButtonPanel: OverlayPanel
     private let subtitleHostingView: NSHostingView<OverlayView>
-    private let controlsChromeHostingView: NSHostingView<OverlayControlsChromeView>
+    private let leftControlsHostingView: NSHostingView<OverlayLeftControlsStripView>
     private let scrollbarHostingView: NSHostingView<OverlayHistoryScrollbarView>
-    private let moveButtonHostingView: NSHostingView<OverlayMoveButtonView>
-    private let assistantFollowUpButtonHostingView: NSHostingView<OverlayAssistantActionButtonView>
-    private let assistantAskButtonHostingView: NSHostingView<OverlayAssistantActionButtonView>
-    private let closeButtonHostingView: NSHostingView<OverlayCloseButtonView>
-    private let resizeButtonHostingView: NSHostingView<OverlayResizeButtonView>
-    private let resetSizeButtonHostingView: NSHostingView<OverlayResetSizeButtonView>
+    private let genieAnimator = OverlayGenieAnimator()
+    private let sourceTracker = OverlaySourceAttachmentTracker()
     private var cancellables = Set<AnyCancellable>()
-    /// Top-left corner (minX, maxY) of the panel after a user drag. nil = use auto-position.
+    /// Top-left corner (minX, maxY) of the panel after a user drag; nil uses auto-position.
     private var userDefinedTopLeft: NSPoint?
     private var userDefinedHeight: Double?
     private var liveResizeWidth: Double?
     private var dragStartTopLeft: NSPoint?
+    private var resizeLockedScreen: OverlayScreenDescriptor?
+    private var pendingResizeWidthRatio: Double?
     private var resizeDragStartWidth: Double?
     private var resizeDragStartHeight: Double?
     private var resizeDragStartTopLeft: NSPoint?
     private var mouseTrackingTimer: Timer?
     private var mouseTrackingMode: MouseTrackingMode = .idle
-    private var workspaceNotificationCancellable: AnyCancellable?
-    private var sourceWindowTrackingTimer: Timer?
-    private var lastSourceWindowFrame: NSRect?
     private var attachToSourceRefreshTask: Task<Void, Never>?
     private var lastAttachToSourceUsesHighLevel: Bool?
 
-    // MARK: - Genie Animation State
     var trayIconRectProvider: (() -> NSRect?)?
-    private var geniePhase: GeniePhase = .idle
     private var panelsShown = false
-    private var genieHideWindow: NSWindow?
-    private var pendingHideSnapshot: NSWindow?
-
-    private enum GeniePhase {
-        case idle, showing, hiding
-    }
 
     private enum MouseTrackingMode {
         case idle
@@ -77,7 +58,7 @@ final class OverlayWindowController {
             backing: .buffered,
             defer: false
         )
-        self.controlsChromePanel = OverlayPanel(
+        self.leftControlsPanel = OverlayPanel(
             contentRect: NSRect(origin: .zero, size: OverlayControlsLayout.stripSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
@@ -89,92 +70,37 @@ final class OverlayWindowController {
             backing: .buffered,
             defer: false
         )
-        self.moveButtonPanel = OverlayPanel(
-            contentRect: NSRect(origin: .zero, size: Self.controlButtonSize),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        self.assistantFollowUpButtonPanel = OverlayPanel(
-            contentRect: NSRect(origin: .zero, size: Self.controlButtonSize),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        self.assistantAskButtonPanel = OverlayPanel(
-            contentRect: NSRect(origin: .zero, size: Self.controlButtonSize),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        self.closeButtonPanel = OverlayPanel(
-            contentRect: NSRect(origin: .zero, size: Self.controlButtonSize),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        self.resizeButtonPanel = OverlayPanel(
-            contentRect: NSRect(origin: .zero, size: Self.controlButtonSize),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        self.resetSizeButtonPanel = OverlayPanel(
-            contentRect: NSRect(origin: .zero, size: Self.controlButtonSize),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
         self.subtitleHostingView = NSHostingView(
             rootView: OverlayView(model: model, interactionState: interactionState)
         )
-        self.controlsChromeHostingView = NSHostingView(rootView: OverlayControlsChromeView())
-        self.scrollbarHostingView = NSHostingView(
-            rootView: OverlayHistoryScrollbarView(model: model, interactionState: interactionState)
-        )
-        self.moveButtonHostingView = NSHostingView(
-            rootView: OverlayMoveButtonView(
+        self.leftControlsHostingView = NSHostingView(
+            rootView: OverlayLeftControlsStripView(
+                model: model,
                 onMoveDragStart: {},
                 onMoveDragChanged: { _ in },
-                onMoveDragEnded: {}
-            )
-        )
-        self.assistantFollowUpButtonHostingView = NSHostingView(
-            rootView: OverlayAssistantActionButtonView(model: model, action: .followUp)
-        )
-        self.assistantAskButtonHostingView = NSHostingView(
-            rootView: OverlayAssistantActionButtonView(model: model, action: .ask)
-        )
-        self.closeButtonHostingView = NSHostingView(rootView: OverlayCloseButtonView(model: model))
-        self.resizeButtonHostingView = NSHostingView(
-            rootView: OverlayResizeButtonView(
+                onMoveDragEnded: {},
+                onResetSize: {},
+                onClose: {},
                 onResizeDragStart: {},
                 onResizeDragChanged: { _ in },
                 onResizeDragEnded: {}
             )
         )
-        self.resetSizeButtonHostingView = NSHostingView(
-            rootView: OverlayResetSizeButtonView(model: model, onReset: {})
+        self.scrollbarHostingView = NSHostingView(
+            rootView: OverlayHistoryScrollbarView(model: model, interactionState: interactionState)
         )
 
         configurePanels()
-        moveButtonHostingView.rootView = OverlayMoveButtonView(
+        leftControlsHostingView.rootView = OverlayLeftControlsStripView(
+            model: model,
             onMoveDragStart: { [weak self] in self?.beginControlDrag() },
             onMoveDragChanged: { [weak self] translation in self?.updateControlDrag(with: translation) },
-            onMoveDragEnded: { [weak self] in self?.endControlDrag() }
-        )
-        closeButtonHostingView.rootView = OverlayCloseButtonView(
-            model: model,
-            onClose: { [weak self] in self?.handleCloseButtonPress() }
-        )
-        resizeButtonHostingView.rootView = OverlayResizeButtonView(
+            onMoveDragEnded: { [weak self] in self?.endControlDrag() },
+            onResetSize: { [weak self] in self?.resetOverlaySizeToDefault() },
+            onClose: { [weak self] in self?.handleCloseButtonPress() },
             onResizeDragStart: { [weak self] in self?.beginResizeDrag() },
             onResizeDragChanged: { [weak self] translation in self?.updateResizeDrag(with: translation) },
             onResizeDragEnded: { [weak self] in self?.endResizeDrag() }
-        )
-        resetSizeButtonHostingView.rootView = OverlayResetSizeButtonView(
-            model: model,
-            onReset: { [weak self] in self?.resetOverlaySizeToDefault() }
         )
         scrollbarHostingView.rootView = OverlayHistoryScrollbarView(
             model: model,
@@ -187,68 +113,30 @@ final class OverlayWindowController {
 
     deinit {
         mouseTrackingTimer?.invalidate()
-        sourceWindowTrackingTimer?.invalidate()
         attachToSourceRefreshTask?.cancel()
+    }
+
+    private var childPanels: [OverlayPanel] {
+        [leftControlsPanel, scrollbarPanel]
+    }
+
+    private var allPanels: [OverlayPanel] {
+        [panel] + childPanels
     }
 
     private func configurePanels() {
         configurePanel(panel, acceptsInput: false, level: .screenSaver)
         panel.contentView = subtitleHostingView
 
-        configurePanel(controlsChromePanel, acceptsInput: false, level: .screenSaver)
-        controlsChromePanel.contentView = controlsChromeHostingView
-
         let controlLevel = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
+        configurePanel(leftControlsPanel, acceptsInput: true, level: controlLevel)
+        leftControlsPanel.contentView = leftControlsHostingView
+
         configurePanel(scrollbarPanel, acceptsInput: true, level: controlLevel)
         scrollbarPanel.contentView = scrollbarHostingView
 
-        configurePanel(moveButtonPanel, acceptsInput: true, level: controlLevel)
-        moveButtonPanel.contentView = moveButtonHostingView
-
-        configurePanel(assistantFollowUpButtonPanel, acceptsInput: true, level: controlLevel)
-        assistantFollowUpButtonPanel.contentView = assistantFollowUpButtonHostingView
-
-        configurePanel(assistantAskButtonPanel, acceptsInput: true, level: controlLevel)
-        assistantAskButtonPanel.contentView = assistantAskButtonHostingView
-
-        configurePanel(closeButtonPanel, acceptsInput: true, level: controlLevel)
-        closeButtonPanel.contentView = closeButtonHostingView
-
-        configurePanel(resizeButtonPanel, acceptsInput: true, level: controlLevel)
-        resizeButtonPanel.contentView = resizeButtonHostingView
-
-        configurePanel(resetSizeButtonPanel, acceptsInput: true, level: controlLevel)
-        resetSizeButtonPanel.contentView = resetSizeButtonHostingView
-
         applyRecordingVisibility(model.overlayStyle.invisibleInRecording)
         syncOverlayContentInputMode()
-    }
-
-    private var allPanels: [OverlayPanel] {
-        [panel, scrollbarPanel] + leftControlPanels
-    }
-
-    private var leftControlPanels: [OverlayPanel] {
-        [
-            controlsChromePanel,
-            moveButtonPanel,
-            assistantFollowUpButtonPanel,
-            assistantAskButtonPanel,
-            closeButtonPanel,
-            resizeButtonPanel,
-            resetSizeButtonPanel,
-        ]
-    }
-
-    private var leftControlButtonPanels: [OverlayPanel] {
-        [
-            moveButtonPanel,
-            assistantFollowUpButtonPanel,
-            assistantAskButtonPanel,
-            resetSizeButtonPanel,
-            closeButtonPanel,
-            resizeButtonPanel,
-        ]
     }
 
     private func configurePanel(_ panel: OverlayPanel, acceptsInput: Bool, level: NSWindow.Level) {
@@ -273,8 +161,7 @@ final class OverlayWindowController {
         for overlayPanel in allPanels {
             overlayPanel.sharingType = sharingType
         }
-        genieHideWindow?.sharingType = sharingType
-        pendingHideSnapshot?.sharingType = sharingType
+        genieAnimator.applySharingType(sharingType)
     }
 
     private static func sharingType(invisibleInRecording: Bool) -> NSWindow.SharingType {
@@ -290,6 +177,18 @@ final class OverlayWindowController {
         panel.ignoresMouseEvents == false
     }
 
+    var panelAllowsKeyFocusForTesting: Bool {
+        panel.allowsKeyFocus
+    }
+
+    var childPanelCountForTesting: Int {
+        panel.childWindows?.count ?? 0
+    }
+
+    var panelAlphaValuesForTesting: [CGFloat] {
+        allPanels.map(\.alphaValue)
+    }
+
     var shouldShowContentForTesting: Bool {
         shouldShowContent
     }
@@ -299,7 +198,72 @@ final class OverlayWindowController {
     }
 
     var hasPendingHideSnapshotForTesting: Bool {
-        pendingHideSnapshot != nil
+        genieAnimator.hasPendingHideSnapshot
+    }
+
+    func beginResizeDragForTesting() {
+        beginResizeDrag()
+    }
+
+    func updateResizeDragForTesting(translation: CGSize) {
+        updateResizeDrag(with: translation)
+    }
+
+    func endResizeDragForTesting() {
+        endResizeDrag()
+    }
+
+    func beginShowingAnimationForTesting(trayRect: NSRect) {
+        panelsShown = true
+        positionPanels()
+        genieAnimator.animateShow(
+            panel: panel,
+            childPanels: childPanels,
+            trayRect: trayRect,
+            onPrepareInstant: {},
+            onComplete: { [weak self] in
+                self?.orderFrontAllPanels(preserveChildAlpha: true)
+            }
+        )
+    }
+
+    func cancelShowingAnimationForTesting() {
+        genieAnimator.cancel(panel: panel, childPanels: childPanels)
+    }
+
+    var geniePhaseForTesting: OverlayGenieAnimator.Phase {
+        genieAnimator.phase
+    }
+
+    func refreshAttachToSourcePresentationForTesting() {
+        refreshAttachToSourcePresentation(animated: false)
+    }
+
+    func resolveScreenForMoveDragForTesting(
+        screens: [OverlayScreenDescriptor],
+        startFrame: NSRect,
+        translation: CGSize
+    ) -> OverlayScreenDescriptor? {
+        dragStartTopLeft = NSPoint(x: startFrame.minX, y: startFrame.maxY)
+        userDefinedTopLeft = NSPoint(
+            x: startFrame.minX + translation.width,
+            y: startFrame.maxY + translation.height
+        )
+        panel.setFrame(startFrame, display: false)
+        defer {
+            dragStartTopLeft = nil
+            userDefinedTopLeft = nil
+        }
+        return OverlayLayoutEngine.resolveScreen(
+            screens: screens,
+            attachToSource: false,
+            sourceWindowFrame: nil,
+            targetDisplayID: nil,
+            dragAnchor: currentDragScreenAnchor(),
+            isPanelVisible: true,
+            currentPanelFrame: startFrame,
+            mouseLocation: startFrame.origin
+        )
     }
 #endif
 
@@ -328,21 +292,25 @@ final class OverlayWindowController {
 
     private func syncOverlayContentInputMode(
         overlayMode: OverlayViewMode? = nil,
-        hasReplies: Bool? = nil
+        hasReplies: Bool? = nil,
+        clickThrough: Bool? = nil
     ) {
         let mode = overlayMode ?? model.assistant.overlayMode
         let hasAssistantReplies = hasReplies ?? (model.assistant.replies.isEmpty == false)
-        panel.ignoresMouseEvents = (mode == .assistantReplies && hasAssistantReplies) == false
+        let interactiveReply = (mode == .assistantReplies && hasAssistantReplies)
+        panel.allowsKeyFocus = interactiveReply
+        panel.ignoresMouseEvents = interactiveReply ? false : (clickThrough ?? model.overlayStyle.clickThrough)
     }
 
     private func bindModel() {
         model.$isOverlayVisible
             .sink { [weak self] newVisible in
                 guard let self else { return }
-                // Capture snapshot synchronously (before SwiftUI re-renders)
-                // @Published fires on willSet, so current view content is still intact
+                // @Published emits during willSet while SwiftUI still renders the outgoing frame.
                 self.captureHideSnapshotIfNeeded(
-                    newVisible: newVisible, newState: self.model.overlayState)
+                    newVisible: newVisible,
+                    newState: self.model.overlayState
+                )
                 self.scheduleWindowSync()
             }
             .store(in: &cancellables)
@@ -351,13 +319,23 @@ final class OverlayWindowController {
             .sink { [weak self] newState in
                 guard let self else { return }
                 self.captureHideSnapshotIfNeeded(
-                    newVisible: self.model.isOverlayVisible, newState: newState)
+                    newVisible: self.model.isOverlayVisible,
+                    newState: newState
+                )
                 self.scheduleWindowSync()
             }
             .store(in: &cancellables)
 
         model.$overlayStyle
             .sink { [weak self] _ in self?.scheduleWindowSync() }
+            .store(in: &cancellables)
+
+        model.$overlayStyle
+            .map(\.clickThrough)
+            .removeDuplicates()
+            .sink { [weak self] clickThrough in
+                self?.syncOverlayContentInputMode(clickThrough: clickThrough)
+            }
             .store(in: &cancellables)
 
         model.assistant.$overlayMode
@@ -391,9 +369,25 @@ final class OverlayWindowController {
             .sink { [weak self] _ in self?.scheduleWindowSync() }
             .store(in: &cancellables)
 
-        workspaceNotificationCancellable = NSWorkspace.shared.notificationCenter
+        NSWorkspace.shared.notificationCenter
             .publisher(for: NSWorkspace.didActivateApplicationNotification)
             .sink { [weak self] _ in self?.scheduleAttachToSourceRefresh() }
+            .store(in: &cancellables)
+
+        NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.activeSpaceDidChangeNotification)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.cancelActiveInteractions()
+                self.scheduleAttachToSourceRefresh()
+                if self.panelsShown, self.genieAnimator.phase == .idle {
+                    self.attachChildPanels()
+                    if self.lastAttachToSourceUsesHighLevel != false {
+                        self.panel.orderFrontRegardless()
+                    }
+                }
+            }
+            .store(in: &cancellables)
 
         model.$overlayStyle
             .map(\.attachToSource)
@@ -404,16 +398,13 @@ final class OverlayWindowController {
         model.$overlayStyle
             .map(\.invisibleInRecording)
             .removeDuplicates()
-            // @Published emits during willSet, so use the emitted value instead of
-            // reading model.overlayStyle here (which would still be the old style).
+            // @Published emits during willSet, so forward the emitted value rather than reading model.overlayStyle.
             .sink { [weak self] invisibleInRecording in
                 self?.applyRecordingVisibility(invisibleInRecording)
             }
             .store(in: &cancellables)
     }
 
-    /// Pre-capture a snapshot of the overlay while content is still rendered.
-    /// Called synchronously from Combine sinks (during willSet, before SwiftUI updates).
     private func captureHideSnapshotIfNeeded(
         newVisible: Bool,
         newState: OverlayPreviewState?,
@@ -426,22 +417,34 @@ final class OverlayWindowController {
             overlayMode: newOverlayMode ?? model.assistant.overlayMode,
             hasAssistantReplies: newHasAssistantReplies ?? (model.assistant.replies.isEmpty == false)
         )
-        guard !willShow, panelsShown, pendingHideSnapshot == nil else { return }
-        pendingHideSnapshot = createSnapshotWindow(of: panel, frame: panel.frame)
+        guard !willShow, panelsShown, genieAnimator.hasPendingHideSnapshot == false else { return }
+        genieAnimator.captureHideSnapshotIfNeeded(
+            from: panel,
+            sharingType: Self.sharingType(invisibleInRecording: model.overlayStyle.invisibleInRecording),
+            collectionBehavior: Self.panelCollectionBehavior
+        )
     }
 
     private func handleCloseButtonPress() {
-        if geniePhase == .showing {
-            cancelGenieAnimation()
+        cancelActiveInteractions()
+        if genieAnimator.phase == .showing {
+            genieAnimator.cancel(panel: panel, childPanels: childPanels)
         }
 
         if panelsShown {
             captureHideSnapshotIfNeeded(newVisible: false, newState: nil)
             panelsShown = false
             stopMouseTracking()
-            stopSourceWindowTracking()
+            sourceTracker.stopTracking()
             interactionState.updatePassThroughBubble(nil)
-            animateGenieHide()
+            genieAnimator.animateHide(
+                panel: panel,
+                childPanels: childPanels,
+                trayRect: trayIconRectProvider?(),
+                onHidePanels: { [weak self] in
+                    self?.orderOutAllPanels()
+                }
+            )
         }
 
         model.stopSession()
@@ -456,33 +459,51 @@ final class OverlayWindowController {
     private func syncWindow() {
         let shouldShow = shouldShowContent
 
-        // A state change can briefly schedule a hide snapshot before another
-        // same-turn update restores displayable content. Once the existing panels
-        // remain visible, that snapshot is stale and must not animate later.
-        if shouldShow, panelsShown, geniePhase == .idle {
-            pendingHideSnapshot?.orderOut(nil)
-            pendingHideSnapshot = nil
+        // Discard snapshots scheduled before a same-turn state update restores visible content.
+        if shouldShow, panelsShown, genieAnimator.phase == .idle {
+            genieAnimator.discardPendingHideSnapshot()
         }
 
         if shouldShow && !panelsShown {
-            // Transition: hidden → visible
             panelsShown = true
-            if geniePhase == .hiding { cancelGenieAnimation() }
+            if genieAnimator.phase == .hiding {
+                genieAnimator.cancel(panel: panel, childPanels: childPanels)
+            }
             updateAttachToSourceLevels()
             positionPanels()
-            animateGenieShow()
+            genieAnimator.animateShow(
+                panel: panel,
+                childPanels: childPanels,
+                trayRect: trayIconRectProvider?(),
+                onPrepareInstant: {},
+                onComplete: { [weak self] in
+                    guard let self else { return }
+                    self.updateAttachToSourceLevels()
+                    self.positionPanels()
+                    self.orderFrontAllPanels(preserveChildAlpha: true)
+                    self.startMouseTrackingIfNeeded()
+                    self.updatePassThroughBubble()
+                }
+            )
         } else if !shouldShow && panelsShown {
-            // Transition: visible → hidden
+            cancelActiveInteractions()
             panelsShown = false
-            if geniePhase == .showing { cancelGenieAnimation() }
+            if genieAnimator.phase == .showing {
+                genieAnimator.cancel(panel: panel, childPanels: childPanels)
+            }
             stopMouseTracking()
-            stopSourceWindowTracking()
+            sourceTracker.stopTracking()
             interactionState.updatePassThroughBubble(nil)
-            animateGenieHide()
-        } else if shouldShow && geniePhase == .idle {
-            // Keep a visible overlay in its current Space instead of re-ordering it
-            // on every subtitle update.
-            // Skip animated repositioning while the user is dragging to prevent jumps.
+            genieAnimator.animateHide(
+                panel: panel,
+                childPanels: childPanels,
+                trayRect: trayIconRectProvider?(),
+                onHidePanels: { [weak self] in
+                    self?.orderOutAllPanels()
+                }
+            )
+        } else if shouldShow && genieAnimator.phase == .idle {
+            // Skip animated repositioning during an active gesture so layout updates do not jump under the pointer.
             let isDragging = dragStartTopLeft != nil || resizeDragStartTopLeft != nil
             if !isDragging {
                 positionPanels(animated: true)
@@ -492,415 +513,137 @@ final class OverlayWindowController {
         }
     }
 
-    // MARK: - Genie Effect Animation
+    // MARK: - Panel Attachment & Ordering
 
-    private func animateGenieShow() {
-        pendingHideSnapshot?.orderOut(nil)
-        pendingHideSnapshot = nil
-
-        guard let trayRect = trayIconRectProvider?() else {
-            // No tray rect available – show instantly
-            geniePhase = .idle
-            updateAttachToSourceLevels()
-            orderFrontAllPanels()
-            startMouseTrackingIfNeeded()
-            updatePassThroughBubble()
-            return
+    private func attachChildPanels() {
+        for child in childPanels where child.parent !== panel {
+            panel.addChildWindow(child, ordered: .above)
         }
+    }
 
-        geniePhase = .showing
-        let finalFrame = panel.frame
-        let duration: TimeInterval = 0.48
+    private func detachChildPanels() {
+        for child in childPanels where child.parent === panel {
+            panel.removeChildWindow(child)
+        }
+    }
 
-        // Start as a tiny strip at the tray icon
-        let startFrame = NSRect(
-            x: trayRect.midX - 15,
-            y: trayRect.minY - 4,
-            width: 30,
-            height: 8
-        )
-
-        // Hide control panels during animation
-        let controlPanels = leftControlPanels + [scrollbarPanel]
-        controlPanels.forEach { $0.alphaValue = 0; $0.orderOut(nil) }
-
-        // Set initial state for main panel
-        panel.setFrame(startFrame, display: false)
-        panel.alphaValue = 0
+    private func orderFrontAllPanels(preserveChildAlpha: Bool = false) {
+        attachChildPanels()
+        panel.alphaValue = 1.0
+        if !preserveChildAlpha {
+            childPanels.forEach { $0.alphaValue = 1.0 }
+        }
         panel.orderFront(nil)
-        panel.orderFrontRegardless()
-
-        // Apply initial perspective warp (tapered toward tray)
-        applyPerspectiveTransform(angle: 0.3)
-
-        // Animate perspective back to flat
-        animateLayerPerspective(fromAngle: 0.3, toAngle: 0, duration: duration,
-                                timing: CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0))
-
-        // Animate frame + alpha
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = duration
-            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
-            self.panel.animator().setFrame(finalFrame, display: true)
-            self.panel.animator().alphaValue = 1.0
-        }, completionHandler: { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, self.geniePhase == .showing else { return }
-                self.resetLayerTransform()
-                self.geniePhase = .idle
-                self.updateAttachToSourceLevels()
-                self.positionPanels()
-                self.orderFrontAllPanels()
-                self.fadeInControlPanels()
-                self.startMouseTrackingIfNeeded()
-                self.updatePassThroughBubble()
+        if lastAttachToSourceUsesHighLevel == false {
+            orderPanelsBelowFrontmostApplication()
+        } else {
+            panel.orderFrontRegardless()
+            for child in childPanels {
+                child.order(.above, relativeTo: panel.windowNumber)
             }
-        })
-    }
-
-    private func animateGenieHide() {
-        // Use the pre-captured snapshot (taken synchronously before SwiftUI re-render)
-        let animWindow = pendingHideSnapshot
-        pendingHideSnapshot = nil
-
-        guard let trayRect = trayIconRectProvider?() else {
-            // No tray rect – hide instantly
-            geniePhase = .idle
-            orderOutAllPanels()
-            animWindow?.orderOut(nil)
-            return
-        }
-
-        geniePhase = .hiding
-        let duration: TimeInterval = 0.42
-
-        // Target: tiny strip at tray icon
-        let targetFrame = NSRect(
-            x: trayRect.midX - 15,
-            y: trayRect.minY - 4,
-            width: 30,
-            height: 8
-        )
-
-        // Hide all real panels immediately
-        orderOutAllPanels()
-
-        guard let animWindow else {
-            geniePhase = .idle
-            return
-        }
-
-        animWindow.orderFront(nil)
-        animWindow.orderFrontRegardless()
-        self.genieHideWindow = animWindow
-
-        // Animate perspective warp on snapshot (flat → tapered toward tray)
-        if let layer = animWindow.contentView?.layer {
-            let anim = CABasicAnimation(keyPath: "transform")
-            anim.fromValue = CATransform3DIdentity
-            var toT = CATransform3DIdentity
-            toT.m34 = -1.0 / 300.0
-            toT = CATransform3DRotate(toT, 0.3, 1, 0, 0)
-            anim.toValue = toT
-            anim.duration = duration
-            anim.timingFunction = CAMediaTimingFunction(controlPoints: 0.5, 0.0, 1.0, 0.35)
-            anim.isRemovedOnCompletion = true
-            layer.transform = toT
-            layer.add(anim, forKey: "geniePerspective")
-        }
-
-        // Animate frame + alpha on snapshot window
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = duration
-            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.5, 0.0, 1.0, 0.35)
-            animWindow.animator().setFrame(targetFrame, display: true)
-            animWindow.animator().alphaValue = 0.0
-        }, completionHandler: { [weak self] in
-            Task { @MainActor [weak self] in
-                animWindow.orderOut(nil)
-                self?.genieHideWindow = nil
-                if self?.geniePhase == .hiding {
-                    self?.geniePhase = .idle
-                }
-            }
-        })
-    }
-
-    private func createSnapshotWindow(of sourcePanel: NSPanel, frame: NSRect) -> NSWindow? {
-        guard let contentView = sourcePanel.contentView,
-              let bitmapRep = contentView.bitmapImageRepForCachingDisplay(in: contentView.bounds) else {
-            return nil
-        }
-        contentView.cacheDisplay(in: contentView.bounds, to: bitmapRep)
-
-        let image = NSImage(size: contentView.bounds.size)
-        image.addRepresentation(bitmapRep)
-
-        let imageView = NSImageView(frame: NSRect(origin: .zero, size: frame.size))
-        imageView.image = image
-        imageView.imageScaling = .scaleAxesIndependently
-        imageView.wantsLayer = true
-
-        let window = NSWindow(
-            contentRect: frame,
-            styleMask: .borderless,
-            backing: .buffered,
-            defer: false
-        )
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.level = .screenSaver
-        window.hasShadow = false
-        window.hidesOnDeactivate = false
-        window.collectionBehavior = Self.panelCollectionBehavior
-        window.sharingType = Self.sharingType(invisibleInRecording: model.overlayStyle.invisibleInRecording)
-        window.contentView = imageView
-
-        return window
-    }
-
-    private func cancelGenieAnimation() {
-        panel.contentView?.layer?.removeAllAnimations()
-        resetLayerTransform()
-        genieHideWindow?.contentView?.layer?.removeAllAnimations()
-        genieHideWindow?.orderOut(nil)
-        genieHideWindow = nil
-        pendingHideSnapshot?.orderOut(nil)
-        pendingHideSnapshot = nil
-        geniePhase = .idle
-    }
-
-    private func applyPerspectiveTransform(angle: CGFloat) {
-        guard let contentView = panel.contentView else { return }
-        contentView.wantsLayer = true
-        guard let layer = contentView.layer else { return }
-        var t = CATransform3DIdentity
-        t.m34 = -1.0 / 300.0
-        t = CATransform3DRotate(t, angle, 1, 0, 0)
-        layer.transform = t
-    }
-
-    private func animateLayerPerspective(fromAngle: CGFloat, toAngle: CGFloat,
-                                          duration: TimeInterval,
-                                          timing: CAMediaTimingFunction) {
-        guard let contentView = panel.contentView else { return }
-        contentView.wantsLayer = true
-        guard let layer = contentView.layer else { return }
-
-        var fromT = CATransform3DIdentity
-        if fromAngle != 0 {
-            fromT.m34 = -1.0 / 300.0
-            fromT = CATransform3DRotate(fromT, fromAngle, 1, 0, 0)
-        }
-
-        var toT = CATransform3DIdentity
-        if toAngle != 0 {
-            toT.m34 = -1.0 / 300.0
-            toT = CATransform3DRotate(toT, toAngle, 1, 0, 0)
-        }
-
-        let anim = CABasicAnimation(keyPath: "transform")
-        anim.fromValue = fromT
-        anim.toValue = toT
-        anim.duration = duration
-        anim.timingFunction = timing
-        anim.isRemovedOnCompletion = true
-        layer.transform = toT
-        layer.add(anim, forKey: "geniePerspective")
-    }
-
-    private func resetLayerTransform() {
-        panel.contentView?.layer?.transform = CATransform3DIdentity
-    }
-
-    private func fadeInControlPanels() {
-        positionPanels()
-        let controlPanels = leftControlPanels + [scrollbarPanel]
-        controlPanels.forEach { $0.alphaValue = 0; $0.orderFront(nil) }
-
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.25
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            controlPanels.forEach { $0.animator().alphaValue = 1.0 }
-        }
-    }
-
-    // MARK: - Panel Ordering
-
-    private func orderFrontAllPanels() {
-        panel.orderFront(nil)
-        panel.orderFrontRegardless()
-
-        for controlPanel in leftControlPanels + [scrollbarPanel] {
-            controlPanel.orderFront(nil)
-            controlPanel.orderFrontRegardless()
         }
     }
 
     private func orderOutAllPanels() {
-        panel.orderOut(nil)
-        for controlPanel in leftControlPanels + [scrollbarPanel] {
-            controlPanel.orderOut(nil)
+        detachChildPanels()
+        allPanels.forEach { $0.orderOut(nil) }
+    }
+
+    // MARK: - Layout
+
+    private func screenDescriptors() -> [OverlayScreenDescriptor] {
+        NSScreen.screens.map {
+            OverlayScreenDescriptor(
+                id: $0.displayIDString,
+                frame: $0.frame,
+                visibleFrame: $0.visibleFrame
+            )
         }
     }
 
-    private func positionPanels(animated: Bool = false) {
-        guard let screen = currentScreen() else { return }
-
-        let visibleFrame = screen.visibleFrame
-        let style = model.overlayStyle
-
-        let persistsUserDefinedPosition = userDefinedTopLeft != nil
-        var overlayFrame: NSRect
-
-        // When attached to a source app, lock width & horizontal position to the source window
-        if style.attachToSource, let sourceFrame = sourceAppWindowFrame() {
-            let width = sourceFrame.width
-            let height = resolvedPanelHeight(in: visibleFrame)
-
-            let originX = sourceFrame.minX
-            let originY: Double
-
-            if let topLeft = userDefinedTopLeft {
-                originY = topLeft.y - height
-            } else {
-                originY = visibleFrame.maxY - style.topInset - height
-            }
-
-            overlayFrame = NSRect(x: originX, y: originY, width: width, height: height)
-        } else {
-            let width = resolvedPanelWidth(in: visibleFrame, style: style)
-            let height = resolvedPanelHeight(in: visibleFrame)
-
-            let originX: Double
-            let originY: Double
-
-            if let topLeft = userDefinedTopLeft {
-                originX = topLeft.x
-                originY = topLeft.y - height
-            } else {
-                originX = visibleFrame.midX - (width / 2)
-                originY = visibleFrame.maxY - style.topInset - height
-            }
-
-            overlayFrame = NSRect(x: originX, y: originY, width: width, height: height)
+    private func currentDragScreenAnchor() -> OverlayDragScreenAnchor {
+        if resizeDragStartTopLeft != nil {
+            return .resizing(
+                lockedScreenID: resizeLockedScreen?.id,
+                lockedScreenFrame: resizeLockedScreen?.frame ?? panel.frame
+            )
         }
+        if dragStartTopLeft != nil {
+            let size = panel.frame.size
+            let candidateFrame: NSRect
+            if let topLeft = userDefinedTopLeft {
+                candidateFrame = NSRect(
+                    x: topLeft.x,
+                    y: topLeft.y - size.height,
+                    width: size.width,
+                    height: size.height
+                )
+            } else {
+                candidateFrame = panel.frame
+            }
+            return .moving(overlayFrame: candidateFrame)
+        }
+        return .none
+    }
 
-        overlayFrame = clampedOverlayFrame(
-            overlayFrame,
-            within: visibleFrame,
-            clampHorizontally: style.attachToSource == false,
-            clampVertically: true
+    private func currentScreenDescriptor() -> OverlayScreenDescriptor? {
+        if model.overlayStyle.attachToSource, sourceTracker.lastSourceWindowFrame == nil {
+            _ = sourceTracker.querySourceAppWindowFrame(model: model)
+        }
+        return OverlayLayoutEngine.resolveScreen(
+            screens: screenDescriptors(),
+            attachToSource: model.overlayStyle.attachToSource,
+            sourceWindowFrame: sourceTracker.lastSourceWindowFrame,
+            targetDisplayID: model.overlayStyle.targetDisplayID,
+            dragAnchor: currentDragScreenAnchor(),
+            isPanelVisible: panel.isVisible,
+            currentPanelFrame: panel.frame,
+            mouseLocation: NSEvent.mouseLocation
+        )
+    }
+
+    private func positionPanels(animated: Bool = false) {
+        guard let screen = currentScreenDescriptor() else { return }
+
+        let result = OverlayLayoutEngine.computeLayout(
+            OverlayLayoutInput(
+                style: model.overlayStyle,
+                userDefinedTopLeft: userDefinedTopLeft,
+                userDefinedHeight: userDefinedHeight,
+                liveResizeWidth: liveResizeWidth,
+                sourceWindowFrame: sourceTracker.lastSourceWindowFrame,
+                lastAttachedFrame: sourceTracker.lastKnownAttachedFrame,
+                screenVisibleFrame: screen.visibleFrame,
+                defaultHeight: defaultPanelHeight(),
+                minimumHeight: Self.minimumOverlayHeight
+            )
         )
 
-        if persistsUserDefinedPosition {
-            userDefinedTopLeft = NSPoint(x: overlayFrame.minX, y: overlayFrame.maxY)
-        }
+        userDefinedTopLeft = result.resolvedUserDefinedTopLeft
 
-        let chromeFrame = controlsChromeFrame(relativeTo: overlayFrame)
-        let scrollbarFrame = historyScrollbarFrame(relativeTo: overlayFrame)
-        let buttonFrames = controlButtonFrames(relativeTo: chromeFrame)
+        let framesMatch = OverlayLayoutEngine.framesApproximatelyEqual(panel.frame, result.overlayFrame)
+            && OverlayLayoutEngine.framesApproximatelyEqual(leftControlsPanel.frame, result.leftControlsFrame)
+            && OverlayLayoutEngine.framesApproximatelyEqual(scrollbarPanel.frame, result.scrollbarFrame)
 
-        if animated {
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.2
-                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                panel.animator().setFrame(overlayFrame, display: true)
-                controlsChromePanel.animator().setFrame(chromeFrame, display: true)
-                scrollbarPanel.animator().setFrame(scrollbarFrame, display: true)
-                for (buttonPanel, frame) in zip(leftControlButtonPanels, buttonFrames) {
-                    buttonPanel.animator().setFrame(frame, display: true)
+        if !framesMatch {
+            if animated {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.2
+                    context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    panel.animator().setFrame(result.overlayFrame, display: true)
+                    leftControlsPanel.animator().setFrame(result.leftControlsFrame, display: true)
+                    scrollbarPanel.animator().setFrame(result.scrollbarFrame, display: true)
                 }
-            }
-        } else {
-            panel.setFrame(overlayFrame, display: true)
-            controlsChromePanel.setFrame(chromeFrame, display: true)
-            scrollbarPanel.setFrame(scrollbarFrame, display: true)
-            for (buttonPanel, frame) in zip(leftControlButtonPanels, buttonFrames) {
-                buttonPanel.setFrame(frame, display: true)
+            } else {
+                panel.setFrame(result.overlayFrame, display: true)
+                leftControlsPanel.setFrame(result.leftControlsFrame, display: true)
+                scrollbarPanel.setFrame(result.scrollbarFrame, display: true)
             }
         }
 
         if panelsShown {
             updateMouseTrackingMode(for: NSEvent.mouseLocation)
         }
-    }
-
-    private func resolvedPanelWidth(in visibleFrame: NSRect, style: OverlayStyle) -> Double {
-        let maximumWidth = min(style.maxWidth, visibleFrame.width)
-        if let liveResizeWidth {
-            return min(max(liveResizeWidth, style.minWidth), maximumWidth)
-        }
-
-        return min(max(visibleFrame.width * style.widthRatio, style.minWidth), maximumWidth)
-    }
-
-    private func clampedOverlayFrame(
-        _ frame: NSRect,
-        within visibleFrame: NSRect,
-        clampHorizontally: Bool,
-        clampVertically: Bool
-    ) -> NSRect {
-        var clampedFrame = frame
-
-        if clampHorizontally {
-            let minimumX = visibleFrame.minX
-            let maximumX = max(minimumX, visibleFrame.maxX - clampedFrame.width)
-            clampedFrame.origin.x = min(max(clampedFrame.origin.x, minimumX), maximumX)
-        }
-
-        if clampVertically {
-            let minimumY = visibleFrame.minY
-            let maximumY = max(minimumY, visibleFrame.maxY - clampedFrame.height)
-            clampedFrame.origin.y = min(max(clampedFrame.origin.y, minimumY), maximumY)
-        }
-
-        return clampedFrame
-    }
-
-    private func controlsChromeFrame(relativeTo overlayFrame: NSRect) -> NSRect {
-        let size = OverlayControlsLayout.stripSize
-        return NSRect(
-            x: overlayFrame.minX + OverlayControlsLayout.outerPadding,
-            y: overlayFrame.minY + OverlayControlsLayout.outerPadding,
-            width: size.width,
-            height: size.height
-        )
-    }
-
-    private func historyScrollbarFrame(relativeTo overlayFrame: NSRect) -> NSRect {
-        NSRect(
-            x: overlayFrame.maxX - OverlayControlsLayout.outerPadding - OverlayHistoryScrollbarLayout.panelWidth,
-            y: overlayFrame.minY + OverlayControlsLayout.outerPadding,
-            width: OverlayHistoryScrollbarLayout.panelWidth,
-            height: max(overlayFrame.height - (OverlayControlsLayout.outerPadding * 2), 1)
-        )
-    }
-
-    private func controlButtonFrames(relativeTo chromeFrame: NSRect) -> [NSRect] {
-        let buttonX = chromeFrame.minX + OverlayControlsLayout.controlPaddingX
-        let topButtonY = chromeFrame.maxY
-            - OverlayControlsLayout.controlPaddingY
-            - OverlayControlsLayout.controlSize
-
-        return (0..<OverlayControlsLayout.controlCount).map { index in
-            NSRect(
-                x: buttonX,
-                y: topButtonY - CGFloat(index) * (OverlayControlsLayout.controlSize + OverlayControlsLayout.controlSpacing),
-                width: OverlayControlsLayout.controlSize,
-                height: OverlayControlsLayout.controlSize
-            )
-        }
-    }
-
-    private func resolvedPanelHeight(in visibleFrame: NSRect) -> Double {
-        let minimumHeight = Self.minimumOverlayHeight
-        let maximumHeight = max(minimumHeight, visibleFrame.height)
-        if let userDefinedHeight {
-            return min(max(userDefinedHeight, minimumHeight), maximumHeight)
-        }
-
-        return min(max(defaultPanelHeight(), minimumHeight), maximumHeight)
     }
 
     private func defaultPanelHeight() -> Double {
@@ -919,6 +662,8 @@ final class OverlayWindowController {
         return min(max(base + historyExtra + draftExtra, 88.0), 280.0)
     }
 
+    // MARK: - Move & Resize Interactions
+
     private func beginControlDrag() {
         dragStartTopLeft = NSPoint(x: panel.frame.minX, y: panel.frame.maxY)
     }
@@ -927,7 +672,6 @@ final class OverlayWindowController {
         guard let dragStartTopLeft else { return }
 
         if model.overlayStyle.attachToSource {
-            // Vertical movement only when attached to source
             userDefinedTopLeft = NSPoint(
                 x: dragStartTopLeft.x,
                 y: dragStartTopLeft.y + translation.height
@@ -946,6 +690,7 @@ final class OverlayWindowController {
     }
 
     private func beginResizeDrag() {
+        resizeLockedScreen = currentScreenDescriptor()
         resizeDragStartWidth = panel.frame.width
         resizeDragStartHeight = panel.frame.height
         resizeDragStartTopLeft = NSPoint(x: panel.frame.minX, y: panel.frame.maxY)
@@ -955,7 +700,7 @@ final class OverlayWindowController {
         guard let resizeDragStartWidth,
               let resizeDragStartHeight,
               let resizeDragStartTopLeft,
-              let screen = currentScreen() else {
+              let screen = resizeLockedScreen ?? currentScreenDescriptor() else {
             return
         }
 
@@ -963,50 +708,63 @@ final class OverlayWindowController {
         guard visibleFrame.width > 0 else { return }
 
         let style = model.overlayStyle
-        let minimumHeight = Self.minimumOverlayHeight
-        let maximumHeight = max(
-            minimumHeight,
-            resizeDragStartTopLeft.y - visibleFrame.minY
-        )
-        let newHeight = min(max(resizeDragStartHeight - translation.height, minimumHeight), maximumHeight)
-
         if style.attachToSource {
-            // Height-only resize when attached to source; width is locked to source window
+            let minimumHeight = Self.minimumOverlayHeight
+            let maximumHeight = max(
+                minimumHeight,
+                Double(resizeDragStartTopLeft.y - visibleFrame.minY)
+            )
+            let newHeight = min(
+                max(resizeDragStartHeight - Double(translation.height), minimumHeight),
+                maximumHeight
+            )
             userDefinedTopLeft = NSPoint(x: resizeDragStartTopLeft.x, y: resizeDragStartTopLeft.y)
             userDefinedHeight = newHeight
         } else {
-            let rightEdgeX = resizeDragStartTopLeft.x + resizeDragStartWidth
-            let maximumWidth = min(
-                min(style.maxWidth, visibleFrame.width),
-                rightEdgeX - visibleFrame.minX
+            let resize = OverlayLayoutEngine.computeResize(
+                startWidth: resizeDragStartWidth,
+                startHeight: resizeDragStartHeight,
+                startTopLeft: resizeDragStartTopLeft,
+                translation: translation,
+                visibleFrame: visibleFrame,
+                style: style,
+                minimumHeight: Self.minimumOverlayHeight
             )
-            let newWidth = min(max(resizeDragStartWidth - translation.width, style.minWidth), maximumWidth)
-            let newWidthRatio = newWidth / visibleFrame.width
-            let newLeftX = rightEdgeX - newWidth
-
-            liveResizeWidth = newWidth
-            model.updateOverlayStyle { style in
-                style.widthRatio = newWidthRatio
-            }
-            userDefinedTopLeft = NSPoint(x: newLeftX, y: resizeDragStartTopLeft.y)
-            userDefinedHeight = newHeight
+            liveResizeWidth = resize.width
+            pendingResizeWidthRatio = resize.widthRatio
+            userDefinedTopLeft = resize.topLeft
+            userDefinedHeight = resize.height
         }
         positionPanels()
     }
 
     private func endResizeDrag() {
+        // Persist widthRatio once at drag end to avoid synchronous disk writes on every pointer event.
+        if let ratio = pendingResizeWidthRatio, model.overlayStyle.attachToSource == false {
+            model.updateOverlayStyle { $0.widthRatio = ratio }
+        }
+        pendingResizeWidthRatio = nil
         liveResizeWidth = nil
+        resizeLockedScreen = nil
+        resizeDragStartWidth = nil
+        resizeDragStartHeight = nil
+        resizeDragStartTopLeft = nil
+    }
+
+    private func cancelActiveInteractions() {
+        dragStartTopLeft = nil
+        liveResizeWidth = nil
+        pendingResizeWidthRatio = nil
+        resizeLockedScreen = nil
         resizeDragStartWidth = nil
         resizeDragStartHeight = nil
         resizeDragStartTopLeft = nil
     }
 
     private func resetOverlaySizeToDefault() {
-        endResizeDrag()
-        endControlDrag()
+        cancelActiveInteractions()
         userDefinedTopLeft = nil
         userDefinedHeight = nil
-        liveResizeWidth = nil
 
         if model.overlayStyle.attachToSource == false {
             model.updateOverlayStyle { style in
@@ -1016,6 +774,8 @@ final class OverlayWindowController {
 
         positionPanels(animated: true)
     }
+
+    // MARK: - Mouse Tracking & Pass-Through Bubble
 
     private func startMouseTrackingIfNeeded() {
         guard panelsShown else { return }
@@ -1068,7 +828,7 @@ final class OverlayWindowController {
             return
         }
 
-        let interactiveFrames = [scrollbarPanel.frame] + leftControlButtonPanels.map(\.frame)
+        let interactiveFrames = [scrollbarPanel.frame, leftControlsPanel.frame]
         guard interactiveFrames.contains(where: { $0.contains(mouseLocation) }) == false else {
             interactionState.updatePassThroughBubble(nil)
             return
@@ -1108,7 +868,7 @@ final class OverlayWindowController {
     }
 
     private func overlayTrackingBounds() -> NSRect {
-        let trackedFrames = [panel.frame] + (leftControlPanels + [scrollbarPanel]).map(\.frame)
+        let trackedFrames = allPanels.map(\.frame)
 
         guard var trackingBounds = trackedFrames.first else {
             return .zero
@@ -1156,7 +916,7 @@ final class OverlayWindowController {
         attachToSourceRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
 
-            refreshAttachToSourcePresentation(animated: geniePhase == .idle)
+            refreshAttachToSourcePresentation(animated: genieAnimator.phase == .idle)
 
             do {
                 try await Task.sleep(nanoseconds: Self.attachToSourceRefreshDelayNanoseconds)
@@ -1165,14 +925,13 @@ final class OverlayWindowController {
             }
 
             guard !Task.isCancelled else { return }
-            refreshAttachToSourcePresentation(animated: geniePhase == .idle)
+            refreshAttachToSourcePresentation(animated: genieAnimator.phase == .idle)
         }
     }
 
     private func refreshAttachToSourcePresentation(animated: Bool) {
         let presentationChanged = updateAttachToSourceLevels()
-
-        guard panelsShown else {
+        guard panelsShown, genieAnimator.phase == .idle else {
             return
         }
 
@@ -1181,226 +940,69 @@ final class OverlayWindowController {
 
     @discardableResult
     private func updateAttachToSourceLevels() -> Bool {
-        let useHighLevel = !model.overlayStyle.attachToSource || isSourceAppFrontmost()
+        if model.overlayStyle.attachToSource {
+            _ = sourceTracker.querySourceAppWindowFrame(model: model)
+        }
+        let useHighLevel = !model.overlayStyle.attachToSource || sourceTracker.isSourceAppFrontmost(model: model)
         let presentationChanged = lastAttachToSourceUsesHighLevel != useHighLevel
         let contentLevel: NSWindow.Level = useHighLevel ? .screenSaver : .normal
         let controlLevel: NSWindow.Level = useHighLevel
             ? NSWindow.Level(rawValue: contentLevel.rawValue + 1)
             : .normal
 
-        let allContentPanels: [OverlayPanel] = [panel, controlsChromePanel]
-        let allControlPanels: [OverlayPanel] = [scrollbarPanel] + leftControlButtonPanels
-
-        for p in allContentPanels {
-            p.level = contentLevel
-            p.isFloatingPanel = useHighLevel
-        }
-        for p in allControlPanels {
-            p.level = controlLevel
-            p.isFloatingPanel = useHighLevel
+        panel.level = contentLevel
+        panel.isFloatingPanel = useHighLevel
+        for child in childPanels {
+            child.level = controlLevel
+            child.isFloatingPanel = useHighLevel
         }
 
-        if panelsShown, presentationChanged, useHighLevel == false {
-            orderPanelsBelowFrontmostApplication()
+        if panelsShown, genieAnimator.phase == .idle, presentationChanged {
+            if useHighLevel == false {
+                orderPanelsBelowFrontmostApplication()
+            } else {
+                attachChildPanels()
+                panel.orderFrontRegardless()
+                for child in childPanels {
+                    child.order(.above, relativeTo: panel.windowNumber)
+                }
+            }
         }
 
         lastAttachToSourceUsesHighLevel = useHighLevel
 
         if model.overlayStyle.attachToSource && panelsShown {
-            startSourceWindowTracking()
+            if genieAnimator.phase == .idle {
+                sourceTracker.startTracking(model: model) { [weak self] in
+                    guard let self, self.genieAnimator.phase == .idle else { return }
+                    self.positionPanels(animated: true)
+                }
+            }
         } else {
-            stopSourceWindowTracking()
+            sourceTracker.stopTracking(clearLastKnown: model.overlayStyle.attachToSource == false)
         }
 
         return presentationChanged
     }
 
     private func orderPanelsBelowFrontmostApplication() {
-        guard let frontmostWindowNumber = frontmostApplicationWindowNumber() else {
+        guard let frontmostWindowNumber = sourceTracker.frontmostApplicationWindowNumber() else {
             return
         }
 
-        let orderedPanels: [NSWindow] = [panel] + (leftControlPanels + [scrollbarPanel])
-
-        for orderedPanel in orderedPanels {
-            orderedPanel.order(.below, relativeTo: frontmostWindowNumber)
+        attachChildPanels()
+        panel.order(.below, relativeTo: frontmostWindowNumber)
+        for child in childPanels {
+            child.order(.above, relativeTo: panel.windowNumber)
         }
-    }
-
-    private func isSourceAppFrontmost() -> Bool {
-        guard let source = model.selectedSource,
-              source.category == .application else {
-            return false
-        }
-        guard let frontmost = NSWorkspace.shared.frontmostApplication else { return false }
-        if let bundleID = frontmost.bundleIdentifier, bundleID == source.detail {
-            return true
-        }
-        return false
-    }
-
-    /// Returns the frame of the source application's main on-screen window
-    /// in Cocoa screen coordinates (origin at bottom-left).
-    /// Picks the largest window by area to avoid matching tooltips, popovers,
-    /// and other transient accessory windows.
-    private func sourceAppWindowFrame() -> NSRect? {
-        guard let source = model.selectedSource,
-              source.category == .application else {
-            return nil
-        }
-
-        // Find the running application matching the source
-        let runningApp = NSWorkspace.shared.runningApplications.first { app in
-            app.bundleIdentifier == source.detail
-        }
-        guard let pid = runningApp?.processIdentifier else { return nil }
-
-        // Query the window list for windows belonging to this PID
-        guard let windowInfoList = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
-        ) as? [[String: Any]] else {
-            return nil
-        }
-
-        let primaryScreenHeight = NSScreen.screens.first?.frame.height ?? 0
-
-        var bestFrame: NSRect?
-        var bestArea: CGFloat = 0
-
-        for info in windowInfoList {
-            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t,
-                  ownerPID == pid,
-                  let boundsDict = info[kCGWindowBounds as String] as? [String: CGFloat],
-                  let layer = info[kCGWindowLayer as String] as? Int,
-                  layer == 0 else {
-                continue
-            }
-
-            let cgW = boundsDict["Width"] ?? 0
-            let cgH = boundsDict["Height"] ?? 0
-
-            // Skip tiny windows (tooltips, status items, etc.)
-            guard cgW > 1, cgH > 1 else { continue }
-
-            let area = cgW * cgH
-            guard area > bestArea else { continue }
-
-            let cgX = boundsDict["X"] ?? 0
-            let cgY = boundsDict["Y"] ?? 0
-
-            // Convert from CG coordinates (top-left origin) to Cocoa coordinates (bottom-left origin)
-            let cocoaY = primaryScreenHeight - cgY - cgH
-            bestFrame = NSRect(x: cgX, y: cocoaY, width: cgW, height: cgH)
-            bestArea = area
-        }
-
-        return bestFrame
-    }
-
-    private func frontmostApplicationWindowNumber() -> Int? {
-        guard let frontmostApplication = NSWorkspace.shared.frontmostApplication else {
-            return nil
-        }
-
-        let frontmostPID = frontmostApplication.processIdentifier
-        guard let windowInfoList = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
-        ) as? [[String: Any]] else {
-            return nil
-        }
-
-        for info in windowInfoList {
-            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t,
-                  ownerPID == frontmostPID,
-                  let layer = info[kCGWindowLayer as String] as? Int,
-                  layer == 0,
-                  let alpha = info[kCGWindowAlpha as String] as? Double,
-                  alpha > 0,
-                  let windowNumber = info[kCGWindowNumber as String] as? Int else {
-                continue
-            }
-
-            return windowNumber
-        }
-
-        return nil
-    }
-
-    private func startSourceWindowTracking() {
-        guard sourceWindowTrackingTimer == nil else { return }
-        lastSourceWindowFrame = sourceAppWindowFrame()
-
-        let timer = Timer(timeInterval: 1.0 / 15.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.pollSourceWindowFrame()
-            }
-        }
-        sourceWindowTrackingTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
-    }
-
-    private func stopSourceWindowTracking() {
-        sourceWindowTrackingTimer?.invalidate()
-        sourceWindowTrackingTimer = nil
-        lastSourceWindowFrame = nil
-    }
-
-    private func pollSourceWindowFrame() {
-        guard model.overlayStyle.attachToSource, panelsShown else {
-            stopSourceWindowTracking()
-            return
-        }
-
-        let newFrame = sourceAppWindowFrame()
-        guard newFrame != lastSourceWindowFrame else { return }
-        lastSourceWindowFrame = newFrame
-        positionPanels(animated: true)
-    }
-
-    private func currentScreen() -> NSScreen? {
-        if model.overlayStyle.attachToSource,
-           let sourceFrame = sourceAppWindowFrame(),
-           let sourceScreen = screen(containing: sourceFrame) {
-            return sourceScreen
-        }
-
-        if let targetDisplayID = model.overlayStyle.targetDisplayID,
-           let matchedScreen = NSScreen.screens.first(where: { $0.displayIDString == targetDisplayID }) {
-            return matchedScreen
-        }
-
-        let isInteractingAcrossDisplays = dragStartTopLeft != nil || resizeDragStartTopLeft != nil
-
-        // Once the overlay is already shown, keep it anchored to its current display
-        // so incidental cursor movement between monitors does not make it jump.
-        if isInteractingAcrossDisplays == false,
-           panel.isVisible,
-           let panelScreen = screen(containing: panel.frame) {
-            return panelScreen
-        }
-
-        return screenForMouseLocation()
-    }
-
-    private func screen(containing frame: NSRect) -> NSScreen? {
-        NSScreen.screens.max { lhs, rhs in
-            lhs.frame.intersection(frame).area < rhs.frame.intersection(frame).area
-        }
-    }
-
-    private func screenForMouseLocation() -> NSScreen? {
-        let mouseLocation = NSEvent.mouseLocation
-
-        return NSScreen.screens.first(where: { $0.frame.contains(mouseLocation) })
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
     }
 }
 
 // MARK: - Panel
 
 private final class OverlayPanel: NSPanel {
-    override var canBecomeKey: Bool { false }
+    var allowsKeyFocus = false
+    override var canBecomeKey: Bool { allowsKeyFocus }
     override var canBecomeMain: Bool { false }
 }
 
@@ -1417,21 +1019,6 @@ private extension OverlayWindowController {
         .ignoresCycle,
         .stationary
     ]
-
-    static let controlButtonSize = CGSize(
-        width: OverlayControlsLayout.controlSize,
-        height: OverlayControlsLayout.controlSize
-    )
-}
-
-private extension NSRect {
-    var area: CGFloat {
-        guard isNull == false, isEmpty == false else {
-            return 0
-        }
-
-        return width * height
-    }
 }
 
 private extension NSScreen {

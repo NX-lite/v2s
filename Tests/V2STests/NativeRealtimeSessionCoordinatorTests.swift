@@ -198,6 +198,160 @@ import Testing
         if let deferredError { throw deferredError }
     }
 
+    @Test func mismatchedLocalEvidenceIsOmittedAtCoordinatorWithoutDroppingPreciseCaptions() async throws {
+        let bag = CoordinatorDriverBag()
+        let coordinator = NativeRealtimeSessionCoordinator(
+            credentialStore: RealtimeCredentialStore(backend: CoordinatorCredentialBackend(secret: "fake-secret")),
+            driverFactory: { _, _, _ in
+                let driver = CoordinatorFakeDriver()
+                bag.append(driver)
+                return driver
+            }
+        )
+        var settings = NativeRealtimeSettings.default
+        settings.isEnabled = true
+        settings.credentialReference = "fake-ref"
+        settings.enabledSourceIDs = ["source-a"]
+        let capture = makeCoordinatorCapture(sourceID: "source-a")
+        let startTask = Task { await coordinator.start(captures: [capture.source], settings: settings) }
+        do {
+            let started = await startTask.value
+            #expect(started.count == 1)
+            try offer(Array(repeating: 0, count: 36), to: capture, sampleInterval: 0..<18, captureTimestampNanoseconds: 5)
+            let token = capture.source.input.sourceToken
+            let captureGeneration = capture.source.input.generation
+            for index in 0..<8 {
+                let start = Int64(index * 2)
+                let interval = start..<(start + 2)
+                let captionID = UUID()
+                let utteranceID = "mismatch-\(index)"
+                var evidenceSourceID = "source-a"
+                var evidenceToken = token
+                var evidenceGeneration = captureGeneration
+                var evidenceCaptionID = captionID
+                var evidenceUtteranceID = utteranceID
+                var evidenceInterval = interval
+                switch index {
+                case 0: evidenceSourceID = "other-source"
+                case 1: evidenceToken = UUID()
+                case 2: evidenceGeneration &+= 1
+                case 3: evidenceCaptionID = UUID()
+                case 4: evidenceUtteranceID = "other-utterance"
+                case 5: evidenceInterval = (start + 1)..<(start + 3)
+                default: break
+                }
+                let evidence = try #require(RealtimeLocalASREvidence(
+                    sourceID: evidenceSourceID, sourceToken: evidenceToken,
+                    captureGeneration: evidenceGeneration, captionID: evidenceCaptionID,
+                    utteranceID: evidenceUtteranceID, sampleInterval: evidenceInterval,
+                    text: "sentinel-\(index)"
+                ))
+                let metadata = RealtimeAcceptedCaptionMetadata(
+                    sourceID: "source-a", sourceToken: token,
+                    captureGeneration: captureGeneration, captionID: captionID,
+                    utteranceID: utteranceID, sourceLanguageID: "en", targetLanguageID: "zh-Hans",
+                    sampleInterval: interval, localASREvidence: evidence
+                )
+                #expect(await coordinator.submitAcceptedCaption(metadata) == .queued)
+                try await requireCoordinatorCondition("mismatched evidence audio commit \(index)") {
+                    guard let driver = bag.all().first else { return false }
+                    return await driver.committedUtterances().count == index + 1
+                }
+                let driver = try #require(bag.all().first)
+                let committed = await driver.committedUtterances()
+                #expect(committed[index].startMonotonicNanoseconds == UInt64(start) * 62_500)
+                #expect(committed[index].endMonotonicNanoseconds == UInt64(start + 2) * 62_500)
+                if index < 6 {
+                    #expect(committed[index].localASREvidence == nil)
+                } else {
+                    #expect(committed[index].localASREvidence?.evidence.text == "sentinel-\(index)")
+                    #expect(committed[index].localASREvidence?.evidence.captionID == captionID)
+                }
+                await driver.yieldEvent(.utteranceCompleted(
+                    sourceAlias: committed[index].sourceAlias,
+                    generation: committed[index].generation,
+                    captionID: captionID,
+                    utteranceID: utteranceID
+                ))
+            }
+        } catch {
+            await coordinator.stop()
+            throw error
+        }
+        await coordinator.stop()
+    }
+
+    @Test func separateSourceAcceptedHintsStayOnTheirOwnNativeUtterances() async throws {
+        let bag = CoordinatorDriverBag()
+        let identities = CoordinatorSourceIdentityBag()
+        let coordinator = NativeRealtimeSessionCoordinator(
+            credentialStore: RealtimeCredentialStore(backend: CoordinatorCredentialBackend(secret: "fake-secret")),
+            driverFactory: { _, _, _ in
+                let driver = CoordinatorFakeDriver()
+                bag.append(driver)
+                return driver
+            }
+        )
+        await coordinator.setSourceReadyHandler { identities.append($0) }
+        var settings = NativeRealtimeSettings.default
+        settings.isEnabled = true
+        settings.credentialReference = "fake-ref"
+        settings.enabledSourceIDs = ["source-a", "source-b"]
+        let first = makeCoordinatorCapture(sourceID: "source-a")
+        let second = makeCoordinatorCapture(sourceID: "source-b")
+        let startTask = Task { await coordinator.start(captures: [first.source, second.source], settings: settings) }
+        do {
+            #expect((await startTask.value).count == 2)
+            try offer([1, 0, 2, 0], to: first, sampleInterval: 0..<2, captureTimestampNanoseconds: 1)
+            try offer([3, 0, 4, 0], to: second, sampleInterval: 0..<2, captureTimestampNanoseconds: 1)
+            let ready = Dictionary(uniqueKeysWithValues: identities.ready().map { ($0.sourceID, $0) })
+            let sentinels = [(first, "accepted-A"), (second, "accepted-B")]
+            for (capture, text) in sentinels {
+                let identity = try #require(ready[capture.source.sourceID])
+                let captionID = UUID()
+                let utteranceID = "\(text)-utterance"
+                let evidence = try #require(RealtimeLocalASREvidence(
+                    sourceID: capture.source.sourceID,
+                    sourceToken: capture.source.input.sourceToken,
+                    captureGeneration: capture.source.input.generation,
+                    captionID: captionID, utteranceID: utteranceID,
+                    sampleInterval: 0..<2, text: text
+                ))
+                let metadata = RealtimeAcceptedCaptionMetadata(
+                    sourceID: capture.source.sourceID,
+                    sourceToken: capture.source.input.sourceToken,
+                    captureGeneration: capture.source.input.generation,
+                    captionID: captionID, utteranceID: utteranceID,
+                    sourceLanguageID: "en", targetLanguageID: "zh-Hans",
+                    sampleInterval: 0..<2, localASREvidence: evidence
+                )
+                #expect(identity.sourceToken == metadata.sourceToken)
+                #expect(await coordinator.submitAcceptedCaption(metadata) == .queued)
+            }
+            try await requireCoordinatorCondition("both source commits") {
+                var total = 0
+                for driver in bag.all() { total += await driver.committedUtterances().count }
+                return total == 2
+            }
+            var committed: [RealtimeUtterance] = []
+            for driver in bag.all() { committed += await driver.committedUtterances() }
+            #expect(committed.count == 2)
+            for utterance in committed {
+                let evidence = try #require(utterance.localASREvidence)
+                let source = identities.ready().first { $0.alias == utterance.sourceAlias }
+                #expect(source != nil)
+                let expected = source?.sourceID == "source-a" ? "accepted-A" : "accepted-B"
+                #expect(evidence.evidence.text == expected)
+                #expect(evidence.sourceAlias == utterance.sourceAlias)
+                #expect(evidence.driverGeneration == utterance.generation)
+            }
+        } catch {
+            await coordinator.stop()
+            throw error
+        }
+        await coordinator.stop()
+    }
+
     @Test func captureRegistrationIsPublishedBeforeCredentialAwaitAndReadyIdentityIsLocal() async throws {
         let backend = SuspendingCoordinatorCredentialBackend()
         let bag = CoordinatorDriverBag()

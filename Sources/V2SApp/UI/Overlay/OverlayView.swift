@@ -12,6 +12,7 @@ struct OverlayView: View {
     @Namespace private var captionFlowNamespace
     @State private var renderedPassThroughBubble: OverlayPassThroughBubble?
     @State private var passThroughRevealProgress: Double = 0.0
+    @State private var passThroughClearTask: Task<Void, Never>?
     @State private var lastDraftSlotHeight: CGFloat = 0.0
     @State private var lastLiveLayersHeight: CGFloat = 0.0
     @State private var lastCommittedSlotHeight: CGFloat = 0.0
@@ -40,6 +41,10 @@ struct OverlayView: View {
         .onAppear {
             syncPassThroughBubble(interactionState.passThroughBubble)
         }
+        .onDisappear {
+            passThroughClearTask?.cancel()
+            passThroughClearTask = nil
+        }
         .onChange(of: interactionState.passThroughBubble) { _, bubble in
             syncPassThroughBubble(bubble)
         }
@@ -55,6 +60,8 @@ struct OverlayView: View {
             assistant: assistant,
             languageID: model.resolvedInterfaceLanguageID
         )
+        .padding(.leading, OverlayControlsLayout.contentLeadingInset)
+        .padding(.trailing, OverlayHistoryScrollbarLayout.panelWidth + OverlayHistoryScrollbarLayout.contentSpacing)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(backgroundView)
         .overlay(
@@ -143,7 +150,7 @@ struct OverlayView: View {
                         }
                     }
                 }
-                .padding(.leading, 20)
+                .padding(.leading, OverlayControlsLayout.contentLeadingInset)
                 .padding(.trailing, 20 + OverlayHistoryScrollbarLayout.panelWidth + OverlayHistoryScrollbarLayout.contentSpacing)
                 // Keep breathing room at the top, but let the live draft stack
                 // spend the full bottom edge budget when the window is shrunk.
@@ -730,11 +737,12 @@ struct OverlayView: View {
         }
     }
 
+    @ViewBuilder
     private var passThroughMask: some View {
-        Rectangle()
-            .fill(Color.white)
-            .overlay {
-                if let hint = renderedPassThroughBubble {
+        if let hint = renderedPassThroughBubble {
+            Rectangle()
+                .fill(Color.white)
+                .overlay {
                     Circle()
                         .fill(
                             RadialGradient(
@@ -756,12 +764,16 @@ struct OverlayView: View {
                         .opacity(passThroughRevealProgress)
                         .blendMode(.destinationOut)
                 }
-            }
-            .compositingGroup()
+                .compositingGroup()
+        } else {
+            Color.white
+        }
     }
 
     private func syncPassThroughBubble(_ bubble: OverlayPassThroughBubble?) {
         if let bubble {
+            passThroughClearTask?.cancel()
+            passThroughClearTask = nil
             renderedPassThroughBubble = bubble
 
             guard passThroughRevealProgress < 1.0 else { return }
@@ -774,6 +786,14 @@ struct OverlayView: View {
         guard renderedPassThroughBubble != nil else { return }
         withAnimation(Self.passThroughTransitionAnimation) {
             passThroughRevealProgress = 0.0
+        }
+
+        passThroughClearTask?.cancel()
+        passThroughClearTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 240_000_000)
+            guard !Task.isCancelled, interactionState.passThroughBubble == nil else { return }
+            renderedPassThroughBubble = nil
+            passThroughClearTask = nil
         }
     }
 }
@@ -869,28 +889,57 @@ struct OverlayControlsChromeView: View {
     }
 }
 
+struct OverlayLeftControlsStripView: View {
+    @ObservedObject var model: AppModel
+    var onMoveDragStart: () -> Void = {}
+    var onMoveDragChanged: (CGSize) -> Void = { _ in }
+    var onMoveDragEnded: () -> Void = {}
+    var onResetSize: () -> Void = {}
+    var onClose: () -> Void = {}
+    var onResizeDragStart: () -> Void = {}
+    var onResizeDragChanged: (CGSize) -> Void = { _ in }
+    var onResizeDragEnded: () -> Void = {}
+
+    var body: some View {
+        ZStack {
+            OverlayControlsChromeView()
+
+            VStack(spacing: OverlayControlsLayout.controlSpacing) {
+                OverlayMoveButtonView(
+                    onMoveDragStart: onMoveDragStart,
+                    onMoveDragChanged: onMoveDragChanged,
+                    onMoveDragEnded: onMoveDragEnded
+                )
+                OverlayAssistantActionButtonView(model: model, action: .followUp)
+                OverlayAssistantActionButtonView(model: model, action: .ask)
+                OverlayResetSizeButtonView(model: model, onReset: onResetSize)
+                OverlayCloseButtonView(model: model, onClose: onClose)
+                OverlayResizeButtonView(
+                    onResizeDragStart: onResizeDragStart,
+                    onResizeDragChanged: onResizeDragChanged,
+                    onResizeDragEnded: onResizeDragEnded
+                )
+            }
+            .padding(.horizontal, OverlayControlsLayout.controlPaddingX)
+            .padding(.vertical, OverlayControlsLayout.controlPaddingY)
+        }
+        .frame(
+            width: OverlayControlsLayout.stripSize.width,
+            height: OverlayControlsLayout.stripSize.height
+        )
+    }
+}
+
 struct OverlayMoveButtonView: View {
     let onMoveDragStart: () -> Void
     let onMoveDragChanged: (CGSize) -> Void
     let onMoveDragEnded: () -> Void
 
-    @State private var isMoveDragging = false
-
     var body: some View {
         OverlayDragHandle(
-            onDragStart: {
-                isMoveDragging = true
-                onMoveDragStart()
-            },
-            onDragChanged: { translation in
-                onMoveDragChanged(translation)
-            },
-            onDragEnded: {
-                if isMoveDragging {
-                    onMoveDragEnded()
-                }
-                isMoveDragging = false
-            }
+            onDragStart: onMoveDragStart,
+            onDragChanged: onMoveDragChanged,
+            onDragEnded: onMoveDragEnded
         )
         .frame(width: OverlayControlsLayout.controlSize, height: OverlayControlsLayout.controlSize)
         .background(Circle().fill(Color.white.opacity(0.12)))
@@ -1276,6 +1325,10 @@ enum OverlayControlsLayout {
         )
     }
 
+    static var contentLeadingInset: CGFloat {
+        stripSize.width + 12
+    }
+
     /// Control panel chrome height (six buttons + vertical padding inside the strip).
     static var controlPanelHeight: CGFloat {
         stripSize.height
@@ -1424,17 +1477,21 @@ final class OverlayDragHandleView: NSView {
     private var dragStartPointInScreen: NSPoint?
 
     override func mouseDown(with event: NSEvent) {
-        guard let startPoint = screenPoint(for: event) else { return }
-        dragStartPointInScreen = startPoint
+        finishDragIfNeeded()
+        dragStartPointInScreen = NSEvent.mouseLocation
         onDragStart?()
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let dragStartPointInScreen,
-              let currentPoint = screenPoint(for: event) else {
+        guard let dragStartPointInScreen else { return }
+        guard (NSEvent.pressedMouseButtons & 1) != 0 else {
+            finishDragIfNeeded()
             return
         }
 
+        // Read screen-space cursor coordinates directly so moving the overlay window
+        // mid-drag does not shift the coordinate reference frame.
+        let currentPoint = NSEvent.mouseLocation
         onDragChanged?(
             CGSize(
                 width: currentPoint.x - dragStartPointInScreen.x,
@@ -1444,19 +1501,29 @@ final class OverlayDragHandleView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        if dragStartPointInScreen != nil {
-            onDragEnded?()
+        finishDragIfNeeded()
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        finishDragIfNeeded()
+        super.rightMouseDown(with: event)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            finishDragIfNeeded()
         }
-        dragStartPointInScreen = nil
     }
 
     override var mouseDownCanMoveWindow: Bool { false }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    private func screenPoint(for event: NSEvent) -> NSPoint? {
-        guard let window else { return nil }
-        return window.convertPoint(toScreen: event.locationInWindow)
+    private func finishDragIfNeeded() {
+        guard dragStartPointInScreen != nil else { return }
+        dragStartPointInScreen = nil
+        onDragEnded?()
     }
 }
 

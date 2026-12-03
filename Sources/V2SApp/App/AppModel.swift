@@ -22,8 +22,8 @@ private struct SessionStartupFailure: Error, AppLocalizableError {
 }
 
 private enum AppBuildInfo {
-    static let marketingVersion = "0.3.38"
-    static let buildNumber = "42"
+    static let marketingVersion = "0.3.39"
+    static let buildNumber = "43"
     static let repositoryURLString = "https://github.com/NX-lite/v2s"
     static let repositoryURL = URL(string: repositoryURLString)
 }
@@ -2794,7 +2794,7 @@ final class AppModel: ObservableObject {
 
             rememberRecognizedSentence(sourceText, sourceID: source.id)
             pendingCaptions.append(caption)
-            bindAcceptedNativeCaption(sentence, caption: caption)
+            bindAcceptedNativeCaption(sentence, sourceText: sourceText, caption: caption)
             translateCaption(caption)
         } else {
             cancelCommittedCaptionArchive()
@@ -2824,7 +2824,7 @@ final class AppModel: ObservableObject {
 
             rememberRecognizedSentence(sourceText, sourceID: source.id)
             pendingCaptions.append(caption)
-            bindAcceptedNativeCaption(sentence, caption: caption)
+            bindAcceptedNativeCaption(sentence, sourceText: sourceText, caption: caption)
             translateCaption(caption)
         }
 
@@ -2852,7 +2852,11 @@ final class AppModel: ObservableObject {
         setStatus(.running(sourceName: activeSourceDisplayName))
     }
 
-    private func bindAcceptedNativeCaption(_ sentence: RecognizedSentence, caption: QueuedCaption) {
+    private func bindAcceptedNativeCaption(
+        _ sentence: RecognizedSentence,
+        sourceText: String,
+        caption: QueuedCaption
+    ) {
         guard let provenance = sentence.audioProvenance,
               provenance.sampleInterval.lowerBound >= 0,
               provenance.sampleInterval.upperBound > provenance.sampleInterval.lowerBound,
@@ -2867,15 +2871,27 @@ final class AppModel: ObservableObject {
               input.terminationError == nil,
               nativeContextIsCurrent(context) else { return }
 
+        let captionID = caption.id
+        let utteranceID = UUID().uuidString
+        let evidence = RealtimeLocalASREvidence(
+            sourceID: caption.sourceID,
+            sourceToken: provenance.sourceToken,
+            captureGeneration: provenance.captureGeneration,
+            captionID: captionID,
+            utteranceID: utteranceID,
+            sampleInterval: provenance.sampleInterval,
+            text: sourceText
+        )
         let metadata = RealtimeAcceptedCaptionMetadata(
             sourceID: caption.sourceID,
             sourceToken: provenance.sourceToken,
             captureGeneration: provenance.captureGeneration,
-            captionID: caption.id,
-            utteranceID: UUID().uuidString,
+            captionID: captionID,
+            utteranceID: utteranceID,
             sourceLanguageID: caption.sourceLanguageID,
             targetLanguageID: caption.targetLanguageID,
-            sampleInterval: provenance.sampleInterval
+            sampleInterval: provenance.sampleInterval,
+            localASREvidence: evidence
         )
         var binding = NativeAcceptedCaptionBinding(metadata: metadata, context: context)
         if let readyIdentity = nativeRealtimeReadyIdentitiesBySourceID[caption.sourceID],

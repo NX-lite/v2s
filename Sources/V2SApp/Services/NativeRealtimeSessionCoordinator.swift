@@ -422,6 +422,31 @@ actor NativeRealtimeSessionCoordinator {
         return .waiting
     }
 
+    private func boundLocalASREvidence(
+        for metadata: RealtimeAcceptedCaptionMetadata,
+        alias: String,
+        generation: Int,
+        startSample: Int64,
+        endSample: Int64
+    ) -> RealtimeBoundLocalASREvidence? {
+        guard let evidence = metadata.localASREvidence,
+              evidence.sourceID == metadata.sourceID,
+              evidence.sourceToken == metadata.sourceToken,
+              evidence.captureGeneration == metadata.captureGeneration,
+              evidence.captionID == metadata.captionID,
+              evidence.utteranceID == metadata.utteranceID,
+              metadata.sampleInterval == evidence.sampleInterval,
+              evidence.sampleInterval.lowerBound == startSample,
+              evidence.sampleInterval.upperBound == endSample,
+              evidence.text.utf8.count <= RealtimeLocalASREvidence.maximumTextUTF8Bytes,
+              !evidence.text.isEmpty else { return nil }
+        return RealtimeBoundLocalASREvidence(
+            evidence: evidence,
+            sourceAlias: alias,
+            driverGeneration: generation
+        )
+    }
+
     private func pumpCaption(sourceID: String) {
         guard var running = runningSources[sourceID], running.lease.isActive,
               var state = captionSourcesByID[sourceID],
@@ -470,7 +495,14 @@ actor NativeRealtimeSessionCoordinator {
                     utteranceID: metadata.utteranceID,
                     startMonotonicNanoseconds: startNanoseconds,
                     endMonotonicNanoseconds: endNanoseconds,
-                    requiresPreciseSampleCoverage: true
+                    requiresPreciseSampleCoverage: true,
+                    localASREvidence: boundLocalASREvidence(
+                        for: metadata,
+                        alias: running.alias,
+                        generation: running.generation,
+                        startSample: interval.lowerBound,
+                        endSample: interval.upperBound
+                    )
                 )
                 let driver = running.driver
                 let driverGeneration = running.generation

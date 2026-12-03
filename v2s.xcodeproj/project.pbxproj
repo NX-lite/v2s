@@ -75,6 +75,9 @@
 		B00000000000000000000114 /* NativeRealtimeSessionDriver.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000115 /* NativeRealtimeSessionDriver.swift */; };
 		B00000000000000000000117 /* NativeRealtimeSessionCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000116 /* NativeRealtimeSessionCoordinator.swift */; };
 		B0000000000000000000011A /* SpeechSampleProvenance.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0000000000000000000011B /* SpeechSampleProvenance.swift */; };
+		B00000000000000000000120 /* OverlayLayoutEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000121 /* OverlayLayoutEngine.swift */; };
+		B00000000000000000000122 /* OverlayGenieAnimator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000123 /* OverlayGenieAnimator.swift */; };
+		B00000000000000000000124 /* OverlaySourceAttachmentTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000125 /* OverlaySourceAttachmentTracker.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -147,6 +150,9 @@
 		B00000000000000000000115 /* NativeRealtimeSessionDriver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeRealtimeSessionDriver.swift; sourceTree = "<group>"; };
 		B00000000000000000000116 /* NativeRealtimeSessionCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeRealtimeSessionCoordinator.swift; sourceTree = "<group>"; };
 		B0000000000000000000011B /* SpeechSampleProvenance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechSampleProvenance.swift; sourceTree = "<group>"; };
+		B00000000000000000000121 /* OverlayLayoutEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverlayLayoutEngine.swift; sourceTree = "<group>"; };
+		B00000000000000000000123 /* OverlayGenieAnimator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverlayGenieAnimator.swift; sourceTree = "<group>"; };
+		B00000000000000000000125 /* OverlaySourceAttachmentTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverlaySourceAttachmentTracker.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -312,6 +318,9 @@
 			isa = PBXGroup;
 			children = (
 				A00000000000000000000108 /* AssistantReplyView.swift */,
+				B00000000000000000000123 /* OverlayGenieAnimator.swift */,
+				B00000000000000000000121 /* OverlayLayoutEngine.swift */,
+				B00000000000000000000125 /* OverlaySourceAttachmentTracker.swift */,
 				A0000000000000000000003B /* OverlayView.swift */,
 				A0000000000000000000003C /* OverlayWindowController.swift */,
 			);
@@ -487,6 +496,9 @@
 				A00000000000000000000068 /* SpeedMonitor.swift in Sources */,
 				A0000000000000000000005B /* OverlayView.swift in Sources */,
 				A00000000000000000000118 /* AssistantReplyView.swift in Sources */,
+				B00000000000000000000120 /* OverlayLayoutEngine.swift in Sources */,
+				B00000000000000000000122 /* OverlayGenieAnimator.swift in Sources */,
+				B00000000000000000000124 /* OverlaySourceAttachmentTracker.swift in Sources */,
 				A0000000000000000000005C /* OverlayWindowController.swift in Sources */,
 				A0000000000000000000008C /* QuickSettingsControls.swift in Sources */,
 				A0000000000000000000005D /* SettingsView.swift in Sources */,
@@ -542,7 +554,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 42;
+				CURRENT_PROJECT_VERSION = 43;
 				COREML_CODEGEN_LANGUAGE = None;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
@@ -552,7 +564,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 0.3.38;
+				MARKETING_VERSION = 0.3.39;
 				ONLY_ACTIVE_ARCH = YES;
 				PRODUCT_BUNDLE_IDENTIFIER = com.franklioxygen.v2s;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -572,7 +584,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 42;
+				CURRENT_PROJECT_VERSION = 43;
 				COREML_CODEGEN_LANGUAGE = None;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
@@ -582,7 +594,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 0.3.38;
+				MARKETING_VERSION = 0.3.39;
 				PRODUCT_BUNDLE_IDENTIFIER = com.franklioxygen.v2s;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;

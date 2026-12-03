@@ -420,8 +420,14 @@ test('Command Line Tools tests bypass unavailable coremlc without changing Xcode
 });
 
 test('fork identity keeps upstream versioning and documents the opt-in assistant data flow', () => {
-  assert.match(appModel, /static let marketingVersion = "0\.3\.38"/);
-  assert.match(appModel, /static let buildNumber = "42"/);
+  const marketingVersionMatch = project.match(/MARKETING_VERSION = ([^;]+);/);
+  const buildNumberMatch = project.match(/CURRENT_PROJECT_VERSION = ([^;]+);/);
+  assert.ok(marketingVersionMatch, 'project.pbxproj must declare MARKETING_VERSION');
+  assert.ok(buildNumberMatch, 'project.pbxproj must declare CURRENT_PROJECT_VERSION');
+  const escapedVersion = marketingVersionMatch[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escapedBuild = buildNumberMatch[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  assert.match(appModel, new RegExp(`static let marketingVersion = "${escapedVersion}"`));
+  assert.match(appModel, new RegExp(`static let buildNumber = "${escapedBuild}"`));
   assert.match(appModel, /static let repositoryURLString = "https:\/\/github\.com\/NX-lite\/v2s"/);
   assert.match(infoPlist, /https:\/\/github\.com\/NX-lite\/v2s\/releases\/latest\/download\/appcast\.xml/);
   assert.match(updater, /Logger\(subsystem: "com\.nxlite\.v2s", category: "updater"\)/);

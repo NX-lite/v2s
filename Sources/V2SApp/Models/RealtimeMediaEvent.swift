@@ -83,6 +83,7 @@ struct RealtimeUtterance: Equatable, Sendable {
     let startMonotonicNanoseconds: UInt64
     let endMonotonicNanoseconds: UInt64
     let requiresPreciseSampleCoverage: Bool
+    let localASREvidence: RealtimeBoundLocalASREvidence?
 
     init(
         sourceAlias: String,
@@ -91,7 +92,8 @@ struct RealtimeUtterance: Equatable, Sendable {
         utteranceID: String,
         startMonotonicNanoseconds: UInt64,
         endMonotonicNanoseconds: UInt64,
-        requiresPreciseSampleCoverage: Bool = false
+        requiresPreciseSampleCoverage: Bool = false,
+        localASREvidence: RealtimeBoundLocalASREvidence? = nil
     ) {
         self.sourceAlias = sourceAlias
         self.generation = generation
@@ -100,7 +102,43 @@ struct RealtimeUtterance: Equatable, Sendable {
         self.startMonotonicNanoseconds = startMonotonicNanoseconds
         self.endMonotonicNanoseconds = endMonotonicNanoseconds
         self.requiresPreciseSampleCoverage = requiresPreciseSampleCoverage
+        self.localASREvidence = localASREvidence
     }
+}
+
+/// Sanitized original local-ASR text, bound to the accepted caption's exact
+/// capture and canonical sample interval. Never serialize these local IDs.
+struct RealtimeLocalASREvidence: Equatable, Sendable {
+    static let maximumTextUTF8Bytes = 2_048
+
+    let sourceID: String
+    let sourceToken: UUID
+    let captureGeneration: UInt64
+    let captionID: UUID
+    let utteranceID: String
+    let sampleInterval: NormalizedAudioSampleInterval
+    let text: String
+
+    init?(sourceID: String, sourceToken: UUID, captureGeneration: UInt64,
+          captionID: UUID, utteranceID: String, sampleInterval: NormalizedAudioSampleInterval,
+          text: String) {
+        guard !sourceID.isEmpty, !utteranceID.isEmpty, !text.isEmpty,
+              text.utf8.count <= Self.maximumTextUTF8Bytes else { return nil }
+        self.sourceID = sourceID
+        self.sourceToken = sourceToken
+        self.captureGeneration = captureGeneration
+        self.captionID = captionID
+        self.utteranceID = utteranceID
+        self.sampleInterval = sampleInterval
+        self.text = text
+    }
+}
+
+/// The coordinator adds its authoritative stream identity before admission.
+struct RealtimeBoundLocalASREvidence: Equatable, Sendable {
+    let evidence: RealtimeLocalASREvidence
+    let sourceAlias: String
+    let driverGeneration: Int
 }
 
 struct RealtimeAcceptedCaptionMetadata: Equatable, Sendable {
@@ -112,6 +150,29 @@ struct RealtimeAcceptedCaptionMetadata: Equatable, Sendable {
     let sourceLanguageID: String
     let targetLanguageID: String
     let sampleInterval: NormalizedAudioSampleInterval?
+    let localASREvidence: RealtimeLocalASREvidence?
+
+    init(
+        sourceID: String,
+        sourceToken: UUID,
+        captureGeneration: UInt64,
+        captionID: UUID,
+        utteranceID: String,
+        sourceLanguageID: String,
+        targetLanguageID: String,
+        sampleInterval: NormalizedAudioSampleInterval?,
+        localASREvidence: RealtimeLocalASREvidence? = nil
+    ) {
+        self.sourceID = sourceID
+        self.sourceToken = sourceToken
+        self.captureGeneration = captureGeneration
+        self.captionID = captionID
+        self.utteranceID = utteranceID
+        self.sourceLanguageID = sourceLanguageID
+        self.targetLanguageID = targetLanguageID
+        self.sampleInterval = sampleInterval
+        self.localASREvidence = localASREvidence
+    }
 }
 
 struct RealtimeCaptureRegistration: Equatable, Sendable {

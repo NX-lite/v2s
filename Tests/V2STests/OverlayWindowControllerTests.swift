@@ -14,7 +14,7 @@ import Testing
         )
         let controller = OverlayWindowController(model: model, showTranscript: {})
 
-        #expect(controller.panelSharingTypesForTesting.count == 9)
+        #expect(controller.panelSharingTypesForTesting.count == 3)
         #expect(controller.panelSharingTypesForTesting.allSatisfy { $0 == .readOnly })
 
         model.updateOverlayStyle { $0.invisibleInRecording = true }
@@ -243,6 +243,182 @@ import Testing
 
         #expect(model.overlayHistoryScrollOffset == 0)
         #expect(assistant.replyScrollOffset == 1)
+    }
+
+    @Test func clickThroughToggleControlsMainPanelMouseEventsAndReplyKeyFocus() {
+        let settingsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("v2s-overlay-click-through-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: settingsURL) }
+
+        let assistant = AssistantCoordinator()
+        let model = AppModel(
+            settingsStore: SettingsStore(fileURL: settingsURL),
+            sourceCatalogService: TestSourceCatalogService(),
+            assistant: assistant
+        )
+        let controller = OverlayWindowController(model: model, showTranscript: {})
+
+        #expect(model.overlayStyle.clickThrough == true)
+        #expect(controller.overlayContentAcceptsInputForTesting == false)
+        #expect(controller.panelAllowsKeyFocusForTesting == false)
+
+        model.updateOverlayStyle { $0.clickThrough = false }
+
+        #expect(controller.overlayContentAcceptsInputForTesting == true)
+        #expect(controller.panelAllowsKeyFocusForTesting == false)
+
+        model.requestAssistant(.ask)
+
+        #expect(controller.overlayContentAcceptsInputForTesting == true)
+        #expect(controller.panelAllowsKeyFocusForTesting == true)
+
+        model.assistant.overlayMode = .subtitles
+
+        #expect(controller.overlayContentAcceptsInputForTesting == true)
+        #expect(controller.panelAllowsKeyFocusForTesting == false)
+
+        model.updateOverlayStyle { $0.clickThrough = true }
+
+        #expect(controller.overlayContentAcceptsInputForTesting == false)
+    }
+
+    @Test func childPanelsAttachToMainPanelWhenVisible() async {
+        let settingsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("v2s-overlay-child-panels-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: settingsURL) }
+
+        let model = AppModel(
+            settingsStore: SettingsStore(fileURL: settingsURL),
+            sourceCatalogService: TestSourceCatalogService()
+        )
+        let controller = OverlayWindowController(model: model, showTranscript: {})
+
+        model.showOverlayPreview()
+        await drainMainQueue()
+
+        #expect(controller.panelsShownForTesting == true)
+        #expect(controller.childPanelCountForTesting == 2)
+
+        model.toggleOverlayVisibility()
+        await drainMainQueue()
+
+        #expect(controller.panelsShownForTesting == false)
+        #expect(controller.childPanelCountForTesting == 0)
+    }
+
+    @Test func cancelledGenieShowRestoresFullOpacity() {
+        let settingsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("v2s-overlay-genie-cancel-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: settingsURL) }
+
+        let model = AppModel(
+            settingsStore: SettingsStore(fileURL: settingsURL),
+            sourceCatalogService: TestSourceCatalogService()
+        )
+        let controller = OverlayWindowController(model: model, showTranscript: {})
+
+        let screenFrame = NSScreen.screens.first?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let trayRect = NSRect(x: screenFrame.midX - 12, y: screenFrame.maxY - 24, width: 24, height: 24)
+
+        controller.beginShowingAnimationForTesting(trayRect: trayRect)
+        controller.cancelShowingAnimationForTesting()
+
+        #expect(controller.panelAlphaValuesForTesting.count == 3)
+        #expect(controller.panelAlphaValuesForTesting.allSatisfy { $0 == 1.0 })
+    }
+
+    @Test func resizeDragCommitsWidthRatioOnlyOnEnd() async {
+        let settingsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("v2s-overlay-resize-drag-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: settingsURL) }
+
+        let model = AppModel(
+            settingsStore: SettingsStore(fileURL: settingsURL),
+            sourceCatalogService: TestSourceCatalogService()
+        )
+        let controller = OverlayWindowController(model: model, showTranscript: {})
+
+        let initialWidthRatio = model.overlayStyle.widthRatio
+        model.showOverlayPreview()
+        await drainMainQueue()
+
+        controller.beginResizeDragForTesting()
+        controller.updateResizeDragForTesting(translation: CGSize(width: -80, height: -20))
+
+        // Width ratio stays uncommitted during live drag to avoid disk writes on every pointer event.
+        #expect(model.overlayStyle.widthRatio == initialWidthRatio)
+
+        controller.endResizeDragForTesting()
+
+        if NSScreen.screens.isEmpty == false {
+            #expect(model.overlayStyle.widthRatio != initialWidthRatio)
+        }
+    }
+
+    @Test func moveDragCandidateFrameSwitchesAcrossAdjacentDisplays() {
+        let settingsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("v2s-overlay-move-drag-screens-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: settingsURL) }
+
+        let model = AppModel(
+            settingsStore: SettingsStore(fileURL: settingsURL),
+            sourceCatalogService: TestSourceCatalogService()
+        )
+        let controller = OverlayWindowController(model: model, showTranscript: {})
+
+        let screens = [
+            OverlayScreenDescriptor(
+                id: "left",
+                frame: NSRect(x: 0, y: 0, width: 1440, height: 900),
+                visibleFrame: NSRect(x: 0, y: 0, width: 1440, height: 875)
+            ),
+            OverlayScreenDescriptor(
+                id: "right",
+                frame: NSRect(x: 1440, y: 0, width: 1440, height: 900),
+                visibleFrame: NSRect(x: 1440, y: 0, width: 1440, height: 875)
+            ),
+        ]
+        let startFrame = NSRect(x: 1000, y: 200, width: 400, height: 120)
+
+        let smallDragScreen = controller.resolveScreenForMoveDragForTesting(
+            screens: screens,
+            startFrame: startFrame,
+            translation: CGSize(width: 100, height: 0)
+        )
+        #expect(smallDragScreen?.id == "left")
+
+        let crossDisplayScreen = controller.resolveScreenForMoveDragForTesting(
+            screens: screens,
+            startFrame: startFrame,
+            translation: CGSize(width: 300, height: 0)
+        )
+        #expect(crossDisplayScreen?.id == "right")
+    }
+
+    @Test func attachToSourceRefreshDoesNotAttachChildPanelsWhileGenieShowing() {
+        let settingsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("v2s-overlay-attach-genie-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: settingsURL) }
+
+        let model = AppModel(
+            settingsStore: SettingsStore(fileURL: settingsURL),
+            sourceCatalogService: TestSourceCatalogService()
+        )
+        let controller = OverlayWindowController(model: model, showTranscript: {})
+        model.updateOverlayStyle { $0.attachToSource = true }
+
+        let screenFrame = NSScreen.screens.first?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let trayRect = NSRect(x: screenFrame.midX - 12, y: screenFrame.maxY - 24, width: 24, height: 24)
+
+        controller.beginShowingAnimationForTesting(trayRect: trayRect)
+        defer { controller.cancelShowingAnimationForTesting() }
+
+        if NSScreen.screens.isEmpty == false {
+            #expect(controller.geniePhaseForTesting == .showing)
+            controller.refreshAttachToSourcePresentationForTesting()
+            #expect(controller.geniePhaseForTesting == .showing)
+            #expect(controller.childPanelCountForTesting == 0)
+        }
     }
 
     private func drainMainQueue() async {

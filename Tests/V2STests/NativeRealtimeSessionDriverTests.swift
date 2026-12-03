@@ -1930,6 +1930,123 @@ struct NativeRealtimeSessionDriverTests {
         await driver.stop()
     }
 
+    @Test func preciseLocalASREvidenceIsFrozenAndSentOnlyAfterCommitAcknowledgement() async throws {
+        func stopAndJoin(_ driver: NativeRealtimeSessionDriver) async {
+            let tasks = await driver.backgroundTasksForTesting()
+            await driver.stop()
+            for task in tasks { await task.value }
+        }
+        let (driver, connection, _, startTask) = await makeReadyDriver(profile: .openAIMini)
+        await startTask.value
+        let captionID = UUID()
+        let utteranceID = "bound-utterance"
+        let evidence = try #require(RealtimeLocalASREvidence(
+            sourceID: "local-source", sourceToken: UUID(), captureGeneration: 4,
+            captionID: captionID, utteranceID: utteranceID,
+            sampleInterval: 0..<2, text: "original accepted words"
+        ))
+        let binding = RealtimeBoundLocalASREvidence(
+            evidence: evidence, sourceAlias: "audio-1", driverGeneration: 7
+        )
+        let utterance = RealtimeUtterance(
+            sourceAlias: "audio-1", generation: 7, captionID: captionID,
+            utteranceID: utteranceID, startMonotonicNanoseconds: 0,
+            endMonotonicNanoseconds: 125_000, requiresPreciseSampleCoverage: true,
+            localASREvidence: binding
+        )
+        do {
+            try await driver.sendAudioChunk(makeExactChunk(generation: 7, start: 0, pcm16LEData: Data([0, 0, 1, 0])))
+            try await driver.commit(utterance)
+            #expect(await connection.waitUntilSentMessageCount(3))
+            #expect(await connection.sentMessageTypes() == [
+                "session.update", "input_audio_buffer.append", "input_audio_buffer.commit",
+            ])
+            await connection.enqueue(.text(#"{"type":"input_audio_buffer.committed"}"#))
+            #expect(await connection.waitUntilSentMessageCount(4))
+            let responseText = try #require(await connection.sentTextMessages().last)
+            let response = try #require(try JSONSerialization.jsonObject(with: Data(responseText.utf8)) as? [String: Any])
+            let body = try #require(response["response"] as? [String: Any])
+            let instructions = try #require(body["instructions"] as? String)
+            #expect(instructions.contains("original accepted words"))
+            #expect(instructions.contains("source audio-1 only"))
+        } catch {
+            await stopAndJoin(driver)
+            await startTask.value
+            throw error
+        }
+        await stopAndJoin(driver)
+
+        let (xaiDriver, xaiConnection, _, xaiStartTask) = await makeReadyDriver(profile: .xAIVoice)
+        await xaiStartTask.value
+        do {
+            try await xaiDriver.sendAudioChunk(makeExactChunk(generation: 7, start: 0, pcm16LEData: Data([0, 0, 1, 0])))
+            try await xaiDriver.commit(utterance)
+            #expect(await xaiConnection.waitUntilSentMessageType("input_audio_buffer.commit"))
+            await xaiConnection.enqueue(.text(#"{"type":"input_audio_buffer.committed"}"#))
+            #expect(await xaiConnection.waitUntilSentMessageType("response.create"))
+            let xaiResponseText = try #require(await xaiConnection.sentTextMessages().last)
+            let xaiResponse = try #require(try JSONSerialization.jsonObject(with: Data(xaiResponseText.utf8)) as? [String: Any])
+            let xaiBody = try #require(xaiResponse["response"] as? [String: Any])
+            #expect(xaiBody["modalities"] as? [String] == ["text"])
+            #expect((xaiBody["instructions"] as? String)?.contains("original accepted words") == true)
+        } catch {
+            await stopAndJoin(xaiDriver)
+            await xaiStartTask.value
+            throw error
+        }
+        await stopAndJoin(xaiDriver)
+
+        let (mismatchDriver, mismatchConnection, _, mismatchStartTask) = await makeReadyDriver(profile: .openAIMini)
+        await mismatchStartTask.value
+        do {
+            try await mismatchDriver.sendAudioChunk(makeExactChunk(
+                generation: 7, start: 0, pcm16LEData: Data([0, 0, 1, 0])
+            ))
+            try await mismatchDriver.commit(RealtimeUtterance(
+                sourceAlias: "audio-1", generation: 7, captionID: captionID,
+                utteranceID: utteranceID, startMonotonicNanoseconds: 0,
+                endMonotonicNanoseconds: 125_000, requiresPreciseSampleCoverage: true,
+                localASREvidence: RealtimeBoundLocalASREvidence(
+                    evidence: evidence, sourceAlias: "audio-2", driverGeneration: 7
+                )
+            ))
+            #expect(await mismatchConnection.waitUntilSentMessageType("input_audio_buffer.commit"))
+            await mismatchConnection.enqueue(.text(#"{"type":"input_audio_buffer.committed"}"#))
+            #expect(await mismatchConnection.waitUntilSentMessageType("response.create"))
+            let mismatchText = try #require(await mismatchConnection.sentTextMessages().last)
+            let mismatchResponse = try #require(try JSONSerialization.jsonObject(with: Data(mismatchText.utf8)) as? [String: Any])
+            #expect((mismatchResponse["response"] as? [String: Any])?["instructions"] == nil)
+            #expect(await mismatchConnection.sentMessageTypes().filter { $0 == "input_audio_buffer.append" }.count == 1)
+        } catch {
+            await stopAndJoin(mismatchDriver)
+            await mismatchStartTask.value
+            throw error
+        }
+        await stopAndJoin(mismatchDriver)
+
+        let (compatDriver, compatConnection, _, compatStartTask) = await makeReadyDriver(profile: .xAIVoice)
+        await compatStartTask.value
+        do {
+            try await compatDriver.sendAudioChunk(makeChunk(generation: 7, timestamp: 100, bytes: 4))
+            try await compatDriver.commit(RealtimeUtterance(
+                sourceAlias: "audio-1", generation: 7, captionID: captionID,
+                utteranceID: utteranceID, startMonotonicNanoseconds: 0,
+                endMonotonicNanoseconds: 125_000, localASREvidence: binding
+            ))
+            #expect(await compatConnection.waitUntilSentMessageType("input_audio_buffer.commit"))
+            await compatConnection.enqueue(.text(#"{"type":"input_audio_buffer.committed"}"#))
+            #expect(await compatConnection.waitUntilSentMessageType("response.create"))
+            let compatResponseText = try #require(await compatConnection.sentTextMessages().last)
+            let compatResponse = try #require(try JSONSerialization.jsonObject(with: Data(compatResponseText.utf8)) as? [String: Any])
+            #expect((compatResponse["response"] as? [String: Any])?["instructions"] == nil)
+        } catch {
+            await stopAndJoin(compatDriver)
+            await compatStartTask.value
+            throw error
+        }
+        await stopAndJoin(compatDriver)
+    }
+
     @Test func completedResponseWithAudioContentFailsEveryTextOnlyProvider() async throws {
         for profile in [NativeRealtimeProfile.openAIMini, .xAIVoice, .qwenOmniFlash] {
             let (driver, connection, recorder, task) = await makeReadyDriver(profile: profile)
@@ -2092,6 +2209,68 @@ struct NativeRealtimeSessionDriverTests {
         await driver.stop()
         eventTask.cancel()
         await firstStart.value
+    }
+
+    @Test func heldOldCommitAcknowledgementCannotSendFrozenHintAfterRestart() async throws {
+        let oldConnection = FakeRealtimeWebSocketConnection()
+        let newConnection = FakeRealtimeWebSocketConnection()
+        let connector = FakeRealtimeWebSocketConnector(
+            profile: .openAIMini, connections: [oldConnection, newConnection]
+        )
+        let driver = NativeRealtimeSessionDriver(
+            settings: settings(profile: .openAIMini), credential: "synthetic-key",
+            sourceRole: .microphone, connector: connector, setupTimeout: .seconds(1)
+        )
+        let (recorder, startTask) = launchStart(driver, alias: "audio-1", generation: 7)
+        var restartTask: Task<Void, any Error>?
+        do {
+            #expect(await oldConnection.waitUntilSentMessageCount(1))
+            await oldConnection.enqueue(acknowledgement(for: .openAIMini))
+            #expect(await recorder.waitForOutcome() == .succeeded)
+            await startTask.value
+            let captionID = UUID()
+            let evidence = try #require(RealtimeLocalASREvidence(
+                sourceID: "source-a", sourceToken: UUID(), captureGeneration: 1,
+                captionID: captionID, utteranceID: "old-hint", sampleInterval: 0..<2,
+                text: "old-generation sentinel"
+            ))
+            let binding = RealtimeBoundLocalASREvidence(
+                evidence: evidence, sourceAlias: "audio-1", driverGeneration: 7
+            )
+            try await driver.sendAudioChunk(makeExactChunk(
+                generation: 7, start: 0, pcm16LEData: Data([0, 0, 1, 0])
+            ))
+            try await driver.commit(RealtimeUtterance(
+                sourceAlias: "audio-1", generation: 7, captionID: captionID,
+                utteranceID: "old-hint", startMonotonicNanoseconds: 0,
+                endMonotonicNanoseconds: 125_000, requiresPreciseSampleCoverage: true,
+                localASREvidence: binding
+            ))
+            #expect(await oldConnection.waitUntilSentMessageCount(3))
+            #expect(!(await oldConnection.sentMessageTypes()).contains("response.create"))
+
+            let oldTasks = await driver.backgroundTasksForTesting()
+            await driver.stop()
+            for task in oldTasks { await task.value }
+            restartTask = Task { try await driver.start(sourceAlias: "audio-1", generation: 8) }
+            #expect(await newConnection.waitUntilSentMessageCount(1))
+            await newConnection.enqueue(acknowledgement(for: .openAIMini))
+            try await restartTask?.value
+            await oldConnection.enqueue(.text(#"{"type":"input_audio_buffer.committed"}"#))
+            #expect(!(await newConnection.sentMessageTypes()).contains("response.create"))
+            #expect(!(await newConnection.sentTextMessages()).contains { $0.contains("old-generation sentinel") })
+        } catch {
+            let tasks = await driver.backgroundTasksForTesting()
+            await driver.stop()
+            for task in tasks { await task.value }
+            if let restartTask { _ = try? await restartTask.value }
+            await startTask.value
+            throw error
+        }
+        let tasks = await driver.backgroundTasksForTesting()
+        await driver.stop()
+        for task in tasks { await task.value }
+        await startTask.value
     }
 
     @Test func textOnlySourceFailsIfProviderEmitsOutputAudio() async throws {

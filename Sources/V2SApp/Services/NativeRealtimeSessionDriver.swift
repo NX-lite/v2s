@@ -34,6 +34,7 @@ actor NativeRealtimeSessionDriver: RealtimeSessionDriving {
         let utteranceID: String
         let startMonotonicNanoseconds: UInt64
         let endMonotonicNanoseconds: UInt64
+        let localASREvidence: RealtimeBoundLocalASREvidence?
         var responseID: String?
         var commitBoundarySendStarted = false
         var commitBoundaryFlushed = false
@@ -265,6 +266,7 @@ actor NativeRealtimeSessionDriver: RealtimeSessionDriving {
         var committed: [RealtimeAudioChunk] = []
         var remainder: [RealtimeAudioChunk] = []
         var remainderBytes = 0
+        var hasPreciseCoverage = false
         if audioMailbox.first?.hasPreciseSampleSpan == true {
             guard audioMailbox.allSatisfy(\.hasPreciseSampleSpan) else {
                 throw RealtimeFailureCode.invalidConfiguration
@@ -305,6 +307,7 @@ actor NativeRealtimeSessionDriver: RealtimeSessionDriving {
             guard coveredThrough == utterance.endMonotonicNanoseconds else {
                 throw RealtimeFailureCode.invalidConfiguration
             }
+            hasPreciseCoverage = true
         } else {
             // Compatibility for synthetic callers that have no capture ledger.
             // Production captions use only precise sample spans.
@@ -374,7 +377,8 @@ actor NativeRealtimeSessionDriver: RealtimeSessionDriving {
             captionID: utterance.captionID,
             utteranceID: utterance.utteranceID,
             startMonotonicNanoseconds: utterance.startMonotonicNanoseconds,
-            endMonotonicNanoseconds: utterance.endMonotonicNanoseconds
+            endMonotonicNanoseconds: utterance.endMonotonicNanoseconds,
+            localASREvidence: hasPreciseCoverage ? utterance.localASREvidence : nil
         )
         state = .awaitingCommitAcknowledgement
 
@@ -1150,7 +1154,13 @@ actor NativeRealtimeSessionDriver: RealtimeSessionDriving {
             let responseRequest: RealtimeSocketMessage
             switch settings.profile.provider {
             case .openAI, .xAI:
-                responseRequest = try OpenAIXAIRealtimeCodec.responseCreate(profile: settings.profile)
+                let evidence = validLocalASREvidence(for: pending)
+                responseRequest = try OpenAIXAIRealtimeCodec.responseCreate(
+                    profile: settings.profile,
+                    sourceAlias: pending.sourceAlias,
+                    sourceRole: sourceRole,
+                    evidence: evidence
+                )
             case .qwen:
                 responseRequest = try QwenRealtimeCodec.responseCreate()
             case .gemini:
@@ -1165,6 +1175,32 @@ actor NativeRealtimeSessionDriver: RealtimeSessionDriving {
         } catch {
             await fail(.connectionFailed, operation: operation)
         }
+    }
+
+    private func validLocalASREvidence(
+        for pending: PendingUtterance
+    ) -> OpenAIXAIRealtimeCodec.LocalASRWireEvidence? {
+        guard let binding = pending.localASREvidence,
+              binding.sourceAlias == pending.sourceAlias,
+              binding.driverGeneration == pending.generation,
+              binding.evidence.captionID == pending.captionID,
+              binding.evidence.utteranceID == pending.utteranceID,
+              pending.startMonotonicNanoseconds.isMultiple(of: 62_500),
+              pending.endMonotonicNanoseconds.isMultiple(of: 62_500),
+              let start = Int64(exactly: pending.startMonotonicNanoseconds / 62_500),
+              let end = Int64(exactly: pending.endMonotonicNanoseconds / 62_500),
+              binding.evidence.sampleInterval.lowerBound == start,
+              binding.evidence.sampleInterval.upperBound == end,
+              !binding.evidence.text.isEmpty,
+              binding.evidence.text.utf8.count <= RealtimeLocalASREvidence.maximumTextUTF8Bytes else {
+            return nil
+        }
+        return OpenAIXAIRealtimeCodec.LocalASRWireEvidence(
+            sourceAlias: binding.sourceAlias,
+            captionID: pending.captionID,
+            sampleInterval: binding.evidence.sampleInterval,
+            text: binding.evidence.text
+        )
     }
 
     private func receiveDuringResponse(
