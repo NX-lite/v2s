@@ -258,7 +258,7 @@ struct OpenAIResponsesClient: Sendable {
         let body = GeminiGenerateContentRequest(
             systemInstruction: .init(parts: [.init(text: instructions)]),
             contents: [.init(role: "user", parts: parts)],
-            generationConfig: .init(maxOutputTokens: 900)
+            generationConfig: .init(maxOutputTokens: 4096)
         )
         let request = try jsonRequest(url: url, method: "POST", body: body)
         let sentMedia: SentMediaKind = audioWAVData == nil ? (screenshotPNGData == nil ? .none : .image) : .audio
@@ -293,13 +293,18 @@ struct OpenAIResponsesClient: Sendable {
             audioWAVData: audioWAVData
         )
 
+        var connectRequest = URLRequest(url: url)
+        connectRequest.timeoutInterval = 30
         let connection: any RealtimeWebSocketConnection
         do {
-            connection = try await webSocketConnector.connect(request: URLRequest(url: url))
+            connection = try await webSocketConnector.connect(request: connectRequest)
         } catch {
             throw ClientError.invalidResponse
         }
 
+        var hasSentClientContent = false
+        var modelTurnText = ""
+        var transcriptionText = ""
         do {
             try await sendGeminiLiveMessage(setupText, over: connection)
 
@@ -323,10 +328,9 @@ struct OpenAIResponsesClient: Sendable {
                 }
             }
 
+            hasSentClientContent = true
             try await sendGeminiLiveMessage(clientContentText, over: connection)
 
-            var modelTurnText = ""
-            var transcriptionText = ""
             while true {
                 guard let serverMessage = try await receiveGeminiLiveMessage(from: connection) else {
                     continue
@@ -369,7 +373,23 @@ struct OpenAIResponsesClient: Sendable {
             return Response(text: text, imageWasSent: screenshotPNGData != nil)
         } catch {
             await connection.close()
-            throw error
+            if let clientError = error as? ClientError {
+                throw clientError
+            }
+            if screenshotPNGData != nil,
+               hasSentClientContent,
+               modelTurnText.isEmpty,
+               transcriptionText.isEmpty {
+                let sanitized = Self.sanitize(
+                    error.localizedDescription,
+                    apiKey: apiKey,
+                    sensitiveMediaValues: mediaValues
+                )
+                if !sanitized.isEmpty, Self.isImageUnsupportedError(sanitized) {
+                    throw ClientError.imageUnsupported(message: sanitized)
+                }
+            }
+            throw ClientError.invalidResponse
         }
     }
 
@@ -377,22 +397,13 @@ struct OpenAIResponsesClient: Sendable {
         _ text: String,
         over connection: any RealtimeWebSocketConnection
     ) async throws {
-        do {
-            try await connection.send(.text(text))
-        } catch {
-            throw ClientError.invalidResponse
-        }
+        try await connection.send(.text(text))
     }
 
     private func receiveGeminiLiveMessage(
         from connection: any RealtimeWebSocketConnection
     ) async throws -> GeminiLiveServerMessage? {
-        let message: RealtimeSocketMessage
-        do {
-            message = try await connection.receive()
-        } catch {
-            throw ClientError.invalidResponse
-        }
+        let message = try await connection.receive()
         let data: Data
         switch message {
         case .text(let text):
@@ -624,7 +635,9 @@ struct OpenAIResponsesClient: Sendable {
             return try Self.requiredURL(components)
         }
         let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))
-        guard let encodedModel = model.addingPercentEncoding(withAllowedCharacters: allowed) else {
+        let normalizedModel = Self.strippedGeminiModelIdentifier(model)
+        guard !normalizedModel.isEmpty,
+              let encodedModel = normalizedModel.addingPercentEncoding(withAllowedCharacters: allowed) else {
             throw ClientError.invalidRequest
         }
         let segments: [String]
@@ -666,6 +679,7 @@ struct OpenAIResponsesClient: Sendable {
 
     private static func replaceAPIKey(in components: inout URLComponents, with apiKey: String) {
         let retainedPairs = (components.percentEncodedQuery ?? "").split(separator: "&", omittingEmptySubsequences: false).filter { pair in
+            guard pair.isEmpty == false else { return false }
             let name = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).first ?? pair
             return name.caseInsensitiveCompare("key") != .orderedSame
         }
@@ -799,13 +813,18 @@ struct OpenAIResponsesClient: Sendable {
 
     private static func isImageUnsupportedError(_ message: String) -> Bool {
         let lowercased = message.lowercased()
-        return ["image", "vision", "visual", "multimodal", "multi-modal", "inline_data", "no endpoints"].contains {
+        return [
+            "image", "vision", "visual", "multimodal", "multi-modal", "inline_data", "no endpoints",
+            "payload", "too large", "request entity", "image size", "file size", "size limit",
+            "exceeds limit", "maximum size",
+        ].contains {
             lowercased.contains($0)
         }
     }
 
     private static func isImageCapabilityRejection(status: Int, message: String) -> Bool {
-        status != 401 && status != 403 && status != 429 && !(500..<600).contains(status) && isImageUnsupportedError(message)
+        status == 413
+            || (status != 401 && status != 403 && status != 429 && !(500..<600).contains(status) && isImageUnsupportedError(message))
     }
 
     private static func isAudioCapabilityRejection(status: Int, message: String) -> Bool {
@@ -890,6 +909,9 @@ struct OpenAIResponsesClient: Sendable {
         let statusCode = serverError.code ?? 400
         let rawMessage = serverError.message ?? serverError.status
         guard let rawMessage, !rawMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            if sentMedia == .image && serverError.code == 413 {
+                return .imageUnsupported(message: "HTTP 413")
+            }
             return .invalidResponse
         }
         let message = sanitize(rawMessage, apiKey: apiKey, sensitiveMediaValues: sensitiveMediaValues)
@@ -902,7 +924,31 @@ private struct ChatCompletionRequest: Encodable {
     let messages: [ChatMessage]
     let maxTokens: Int
 
-    enum CodingKeys: String, CodingKey { case model, messages; case maxTokens = "max_tokens" }
+    private enum CodingKeys: String, CodingKey {
+        case model
+        case messages
+        case maxTokens = "max_tokens"
+        case maxCompletionTokens = "max_completion_tokens"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(model, forKey: .model)
+        try container.encode(messages, forKey: .messages)
+        if Self.usesMaxCompletionTokens(model) {
+            try container.encode(maxTokens, forKey: .maxCompletionTokens)
+        } else {
+            try container.encode(maxTokens, forKey: .maxTokens)
+        }
+    }
+
+    private static func usesMaxCompletionTokens(_ model: String) -> Bool {
+        var normalized = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized.hasPrefix("openai/") {
+            normalized = String(normalized.dropFirst("openai/".count))
+        }
+        return ["o1", "o3", "o4", "gpt-5"].contains { normalized.hasPrefix($0) }
+    }
 }
 
 private struct ChatMessage: Encodable {
@@ -1025,7 +1071,30 @@ private struct GeminiPart: Encodable {
 
 private struct ChatCompletionPayload: Decodable {
     struct Choice: Decodable { let message: Message }
-    struct Message: Decodable { let content: String }
+    struct ContentPart: Decodable { let text: String? }
+    struct Message: Decodable {
+        let content: String
+
+        private enum CodingKeys: String, CodingKey { case content }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            guard container.contains(.content) else {
+                content = ""
+                return
+            }
+            if try container.decodeNil(forKey: .content) {
+                content = ""
+                return
+            }
+            if let text = try? container.decode(String.self, forKey: .content) {
+                content = text
+                return
+            }
+            let parts = try container.decode([ContentPart].self, forKey: .content)
+            content = parts.compactMap(\.text).joined(separator: "\n")
+        }
+    }
     let choices: [Choice]
 
     var outputText: String {
@@ -1048,14 +1117,21 @@ private struct ResponsesPayload: Decodable {
 }
 
 private struct GeminiGenerateContentPayload: Decodable {
-    struct Candidate: Decodable { let content: Content }
-    struct Content: Decodable { let parts: [Part] }
-    struct Part: Decodable { let text: String? }
+    struct Candidate: Decodable { let content: Content? }
+    struct Content: Decodable { let parts: [Part]? }
+    struct Part: Decodable {
+        let text: String?
+        let thought: Bool?
+    }
     let candidates: [Candidate]
 
     var outputText: String {
-        candidates.first?.content.parts.compactMap(\.text).joined(separator: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let parts = candidates.first?.content?.parts ?? []
+        let answerParts = parts
+            .filter { $0.thought != true }
+            .compactMap(\.text)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return answerParts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 

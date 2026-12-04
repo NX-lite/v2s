@@ -1810,6 +1810,52 @@ private final class WeakNormalizedRepackBuffers {
         #expect(recorder.sentences.allSatisfy { $0.audioWAVData != nil })
     }
 
+    @Test func recognizedSentenceAndDraftSegmentPreserveDetectedLanguageID() {
+        let defaultSentence = RecognizedSentence(text: "Hello")
+        #expect(defaultSentence.detectedLanguageID == nil)
+
+        let explicitSentence = RecognizedSentence(
+            text: "你好",
+            detectedLanguageID: "zh-Hans"
+        )
+        #expect(explicitSentence.detectedLanguageID == "zh-Hans")
+
+        let defaultDraft = DraftSegment(
+            segmentId: UUID(),
+            sourceText: "Hello",
+            stablePrefixLength: 5,
+            mutableTailText: "",
+            avgConfidence: 0.9,
+            startMs: 0,
+            lastUpdateMs: 500,
+            silenceMs: 0,
+            stabilityScore: 0.9,
+            boundaryScore: 0.2,
+            chunkScore: 0.5,
+            vadProbability: 0.8,
+            words: []
+        )
+        #expect(defaultDraft.detectedLanguageID == nil)
+
+        let explicitDraft = DraftSegment(
+            segmentId: UUID(),
+            sourceText: "你好",
+            stablePrefixLength: 2,
+            mutableTailText: "",
+            avgConfidence: 0.9,
+            startMs: 0,
+            lastUpdateMs: 500,
+            silenceMs: 0,
+            stabilityScore: 0.9,
+            boundaryScore: 0.2,
+            chunkScore: 0.5,
+            vadProbability: 0.8,
+            words: [],
+            detectedLanguageID: "zh-Hans"
+        )
+        #expect(explicitDraft.detectedLanguageID == "zh-Hans")
+    }
+
     private func disposition(
         code: Int,
         message: String = ""

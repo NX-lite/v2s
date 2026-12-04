@@ -10,17 +10,20 @@ struct RecognizedSentence: Equatable, Sendable {
     let promotionSegmentID: UUID?
     let audioWAVData: Data?
     let audioProvenance: RecognizedAudioProvenance?
+    let detectedLanguageID: String?
 
     init(
         text: String,
         promotionSegmentID: UUID? = nil,
         audioWAVData: Data? = nil,
-        audioProvenance: RecognizedAudioProvenance? = nil
+        audioProvenance: RecognizedAudioProvenance? = nil,
+        detectedLanguageID: String? = nil
     ) {
         self.text = text
         self.promotionSegmentID = promotionSegmentID
         self.audioWAVData = audioWAVData
         self.audioProvenance = audioProvenance
+        self.detectedLanguageID = detectedLanguageID
     }
 }
 
@@ -411,6 +414,7 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
         let audioWAVData: Data?
         let audioProvenance: RecognizedAudioProvenance?
         let modernTimedText: ModernSpeechTextSnapshot?
+        let detectedLanguageID: String?
         let deliveryToken: CommittedEmissionDeliveryToken
 
         init(
@@ -419,6 +423,7 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
             audioWAVData: Data? = nil,
             audioProvenance: RecognizedAudioProvenance? = nil,
             modernTimedText: ModernSpeechTextSnapshot? = nil,
+            detectedLanguageID: String? = nil,
             deliveryToken: CommittedEmissionDeliveryToken
         ) {
             self.text = text
@@ -426,6 +431,7 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
             self.audioWAVData = audioWAVData
             self.audioProvenance = audioProvenance
             self.modernTimedText = modernTimedText?.text == text ? modernTimedText : nil
+            self.detectedLanguageID = detectedLanguageID
             self.deliveryToken = deliveryToken
         }
     }
@@ -521,6 +527,13 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
     private var speechRecognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
+    private var secondarySpeechRecognizer: SFSpeechRecognizer?
+    private var secondaryRecognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var secondaryRecognitionTask: SFSpeechRecognitionTask?
+    private var secondaryRecognitionGeneration: Int = 0
+    /// Monotonic task-start uptimes used to align dual-track segment timestamps across restarts.
+    private var legacyPrimaryTaskStartUptime: TimeInterval?
+    private var legacySecondaryTaskStartUptime: TimeInterval?
     /// Advances whenever a recognizer/backend receives a fresh audio timeline. Both
     /// legacy handlers and modern result tasks capture this epoch before dispatching.
     private var recognitionEpoch: Int = 0
@@ -575,12 +588,22 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
     private var recognitionContextualStrings: [String] = []
     private var recognitionBackend: RecognitionBackend = .legacy
     private var activeLocaleIdentifier: String?
+    private var activePrimaryLanguageID: String?
+    private var activeSecondaryLocaleIdentifier: String?
+    private var activeSecondaryLanguageID: String?
+    private var bilingualArbiter = BilingualSpeechArbiter()
+    private var activeDetectedLanguageID: String?
+    private var activeModernTrackIsPrimary = true
+    private var activeLegacyTrackIsPrimary = true
     private var interfaceLanguageID = "en"
     private var modernAnalyzerTask: Task<Void, Never>?
     private var modernResultsTask: Task<Void, Never>?
+    private var secondaryModernSpeechResultTask: Task<Void, Never>?
     private var lastModernCommittedResultIdentity: String?
+    private var secondaryLastModernCommittedResultIdentity: String?
     private var speechAnalyzerState: AnyObject?
     private var speechTranscriberState: AnyObject?
+    private var secondarySpeechTranscriberState: AnyObject?
     private var analyzerInputContinuationState: Any?
     private var analyzerInputFormat: AVAudioFormat?
     private var modernAnalyzerInputYieldForTesting: ((AVAudioPCMBuffer, CMTime?) -> ModernAnalyzerInputDeliveryOutcome)?
@@ -588,6 +611,7 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
     private var latestModernText = ""
     private var latestModernTimedText: ModernSpeechTextSnapshot?
     private var modernCommittedPrefixText = ""
+    private var secondaryModernCommittedPrefixText = ""
 
     private var microphoneCaptureSession: AVCaptureSession?
     private var applicationAudioCapture: ApplicationAudioCapture?
@@ -637,6 +661,10 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
     private var silenceCommitTimer: DispatchSourceTimer?
     private var latestSegments: [SFTranscriptionSegment] = []
     private var latestFormattedText: NSString = ""
+    private var secondaryCommittedSegmentCount = 0
+    private var secondaryCommittedAudioBoundaryTime: TimeInterval?
+    private var secondaryLatestSegments: [SFTranscriptionSegment] = []
+    private var secondaryLatestFormattedText: NSString = ""
 
     // MARK: Silero VAD (captureQueue)
     private var vadEngine: SileroVADEngine?
@@ -669,6 +697,9 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
         interfaceLanguageID: String,
         modeConfig: ModeConfig = .balanced,
         contextualStrings: [String] = [],
+        primaryLanguageID: String? = nil,
+        secondaryLocaleIdentifier: String? = nil,
+        secondaryLanguageID: String? = nil,
         transcriptHandler: @escaping @MainActor (RecognizedSentence) -> Void,
         partialHandler: @escaping @MainActor (DraftSegment?) -> Void,
         errorHandler: @escaping @MainActor (String) -> Void,
@@ -681,6 +712,10 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
             self.modeConfig = modeConfig
             self.recognitionContextualStrings = sanitizeContextualStrings(contextualStrings)
             self.activeLocaleIdentifier = localeIdentifier
+            self.activePrimaryLanguageID = primaryLanguageID
+            self.activeSecondaryLocaleIdentifier = secondaryLocaleIdentifier
+            self.activeSecondaryLanguageID = secondaryLanguageID
+            self.activeDetectedLanguageID = primaryLanguageID
             self.interfaceLanguageID = interfaceLanguageID
             self.errorHandler = errorHandler
             self.fatalErrorHandler = fatalErrorHandler
@@ -694,6 +729,10 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
         self.modeConfig = modeConfig
         self.recognitionContextualStrings = sanitizeContextualStrings(contextualStrings)
         self.activeLocaleIdentifier = localeIdentifier
+        self.activePrimaryLanguageID = primaryLanguageID
+        self.activeSecondaryLocaleIdentifier = secondaryLocaleIdentifier
+        self.activeSecondaryLanguageID = secondaryLanguageID
+        self.activeDetectedLanguageID = primaryLanguageID
         self.interfaceLanguageID = interfaceLanguageID
         self.errorHandler = errorHandler
         self.fatalErrorHandler = fatalErrorHandler
@@ -791,12 +830,13 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
         resetRecognitionFailureState()
         invalidateTranscriptDelivery()
         resetRecognitionEpoch()
-        recognitionRequest?.endAudio()
-        recognitionTask?.cancel()
-        recognitionTask = nil
-        recognitionRequest = nil
-        speechRecognizer = nil
+        cancelLegacySpeechResources()
         activeLocaleIdentifier = nil
+        activePrimaryLanguageID = nil
+        activeSecondaryLocaleIdentifier = nil
+        activeSecondaryLanguageID = nil
+        activeDetectedLanguageID = nil
+        bilingualArbiter.reset()
         resetAudioProcessingState()
         resetLegacyTranscriptionState()
 
@@ -1517,8 +1557,11 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
 
     private func resetRecognitionEpoch() {
         recognitionEpoch &+= 1
+        secondaryRecognitionGeneration &+= 1
         legacyRecognitionSampleMapping = nil
         modernRecognitionSampleMapping = nil
+        bilingualArbiter.reset()
+        activeDetectedLanguageID = activePrimaryLanguageID
         transcriptDeliveryLock.lock()
         deliveryRecognitionEpoch = recognitionEpoch
         transcriptDeliveryLock.unlock()
@@ -1634,6 +1677,7 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
 
     private func configureSpeechRecognizer(localeIdentifier: String) throws {
         stopModernSpeechRecognizer()
+        cancelLegacySpeechResources()
         let locale = Locale(identifier: localeIdentifier)
         guard let recognizer = SFSpeechRecognizer(locale: locale) else {
             throw SessionError.unsupportedSpeechLocale(localeIdentifier)
@@ -1647,17 +1691,45 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
             requiresOnDeviceRecognition: recognizer.supportsOnDeviceRecognition
         )
 
-        let task = recognizer.recognitionTask(with: request, resultHandler: makeRecognitionHandler())
+        let task = recognizer.recognitionTask(
+            with: request,
+            resultHandler: makeRecognitionHandler(isPrimary: true)
+        )
 
         speechRecognizer = recognizer
         recognitionRequest = request
         recognitionTask = task
+        legacyPrimaryTaskStartUptime = ProcessInfo.processInfo.systemUptime
+
+        if let secondaryLocaleID = activeSecondaryLocaleIdentifier,
+           activeSecondaryLanguageID == nil || activeSecondaryLanguageID != activePrimaryLanguageID {
+            let secondaryLocale = Locale(identifier: secondaryLocaleID)
+            // Only run a parallel legacy recognizer when on-device recognition is supported
+            // so we never double Apple's server-based recognition quota.
+            if secondaryLocale.identifier != locale.identifier,
+               let secRecognizer = SFSpeechRecognizer(locale: secondaryLocale),
+               secRecognizer.isAvailable,
+               secRecognizer.supportsOnDeviceRecognition {
+                let secRequest = makeRecognitionRequest(requiresOnDeviceRecognition: true)
+                let secTask = secRecognizer.recognitionTask(
+                    with: secRequest,
+                    resultHandler: makeRecognitionHandler(isPrimary: false)
+                )
+                secondarySpeechRecognizer = secRecognizer
+                secondaryRecognitionRequest = secRequest
+                secondaryRecognitionTask = secTask
+                legacySecondaryTaskStartUptime = ProcessInfo.processInfo.systemUptime
+            }
+        }
+
         setRecognitionBackend(.legacy)
         legacyRecognitionSampleMapping = makeLegacyRecognitionSampleMapping()
         resetRecognitionFailureState()
         resetAudioProcessingState()
         resetLegacyTranscriptionState()
         resetModernTranscriptionState()
+        bilingualArbiter.reset()
+        activeDetectedLanguageID = activePrimaryLanguageID
         cancelSilenceTimer()
         resetDraftState()
 
@@ -1744,21 +1816,59 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
             attributeOptions: [.audioTimeRange, .transcriptionConfidence]
         )
 
-        try await ensureSpeechAnalyzerAssetsIfNeeded(for: transcriber, locale: resolvedLocale)
+        var secondaryTranscriber: SpeechTranscriber?
+        var resolvedSecondaryLocale: Locale?
+        if let secondaryLocaleID = activeSecondaryLocaleIdentifier,
+           activeSecondaryLanguageID == nil || activeSecondaryLanguageID != activePrimaryLanguageID,
+           let secondary = await Self.modernSpeechLocale(equivalentTo: Locale(identifier: secondaryLocaleID)),
+           secondary.identifier != resolvedLocale.identifier {
+            resolvedSecondaryLocale = secondary
+            secondaryTranscriber = SpeechTranscriber(
+                locale: secondary,
+                transcriptionOptions: [],
+                reportingOptions: [.volatileResults, .fastResults],
+                attributeOptions: [.audioTimeRange, .transcriptionConfidence]
+            )
+        }
 
         let options = SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .whileInUse)
-        let analyzer = SpeechAnalyzer(modules: [transcriber], options: options)
         let context = AnalysisContext()
         if recognitionContextualStrings.isEmpty == false {
             context.contextualStrings[.general] = recognitionContextualStrings
         }
-        try await analyzer.setContext(context)
 
-        let preferredFormat = await SpeechAnalyzer.bestAvailableAudioFormat(
-            compatibleWith: [transcriber],
-            considering: processingFormat
-        ) ?? processingFormat
-        try await analyzer.prepareToAnalyze(in: preferredFormat)
+        let analyzer: SpeechAnalyzer
+        let preferredFormat: AVAudioFormat
+        if let secondary = secondaryTranscriber, let secondaryLocale = resolvedSecondaryLocale {
+            do {
+                let built = try await buildPreparedSpeechAnalyzer(
+                    modules: [(transcriber, resolvedLocale), (secondary, secondaryLocale)],
+                    options: options,
+                    context: context
+                )
+                analyzer = built.analyzer
+                preferredFormat = built.preferredFormat
+            } catch {
+                // Fall back to single-locale recognition when dual-module allocation or asset
+                // installation is unsupported (e.g., tooManyAssetLocalesAllocated or unavailable asset).
+                secondaryTranscriber = nil
+                let built = try await buildPreparedSpeechAnalyzer(
+                    modules: [(transcriber, resolvedLocale)],
+                    options: options,
+                    context: context
+                )
+                analyzer = built.analyzer
+                preferredFormat = built.preferredFormat
+            }
+        } else {
+            let built = try await buildPreparedSpeechAnalyzer(
+                modules: [(transcriber, resolvedLocale)],
+                options: options,
+                context: context
+            )
+            analyzer = built.analyzer
+            preferredFormat = built.preferredFormat
+        }
 
         var inputContinuation: AsyncStream<AnalyzerInput>.Continuation?
         let inputStream = AsyncStream<AnalyzerInput>(bufferingPolicy: .bufferingNewest(12)) { continuation in
@@ -1766,12 +1876,14 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
         }
 
         guard let inputContinuation else {
+            await analyzer.cancelAndFinishNow()
             return false
         }
 
         let installed = await installSpeechAnalyzerRecognizer(
             analyzer: analyzer,
             transcriber: transcriber,
+            secondaryTranscriber: secondaryTranscriber,
             preferredFormat: preferredFormat,
             inputStream: inputStream,
             inputContinuation: inputContinuation,
@@ -1785,6 +1897,29 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
         return true
     }
 
+    @available(macOS 26.0, *)
+    private func buildPreparedSpeechAnalyzer(
+        modules: [(transcriber: SpeechTranscriber, locale: Locale)],
+        options: SpeechAnalyzer.Options,
+        context: AnalysisContext
+    ) async throws -> (analyzer: SpeechAnalyzer, preferredFormat: AVAudioFormat) {
+        try await ensureSpeechAnalyzerAssetsIfNeeded(for: modules)
+        let transcribers = modules.map(\.transcriber)
+        let analyzer = SpeechAnalyzer(modules: transcribers, options: options)
+        do {
+            try await analyzer.setContext(context)
+            let preferredFormat = await SpeechAnalyzer.bestAvailableAudioFormat(
+                compatibleWith: transcribers,
+                considering: processingFormat
+            ) ?? processingFormat
+            try await analyzer.prepareToAnalyze(in: preferredFormat)
+            return (analyzer, preferredFormat)
+        } catch {
+            await analyzer.cancelAndFinishNow()
+            throw error
+        }
+    }
+
     /// Installs all modern-recognition state only after confirming this start still owns
     /// the capture queue. Asset setup above can suspend while stop or fallback advances
     /// the epoch; a stale setup must never resurrect the modern backend.
@@ -1792,6 +1927,7 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
     private func installSpeechAnalyzerRecognizer(
         analyzer: SpeechAnalyzer,
         transcriber: SpeechTranscriber,
+        secondaryTranscriber: SpeechTranscriber?,
         preferredFormat: AVAudioFormat,
         inputStream: AsyncStream<AnalyzerInput>,
         inputContinuation: AsyncStream<AnalyzerInput>.Continuation,
@@ -1805,21 +1941,23 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
                 }
 
                 self.stopModernSpeechRecognizer()
+                self.cancelLegacySpeechResources()
                 self.speechAnalyzerState = analyzer
                 self.speechTranscriberState = transcriber
+                self.secondarySpeechTranscriberState = secondaryTranscriber
                 self.analyzerInputContinuationState = inputContinuation
                 self.analyzerInputFormat = preferredFormat
-                self.recognitionRequest = nil
-                self.recognitionTask = nil
-                self.speechRecognizer = nil
                 self.audioConverter = nil
                 self.audioConverterInputSignature = nil
                 self.resetLegacyTranscriptionState()
                 self.resetModernTranscriptionState()
+                self.bilingualArbiter.reset()
+                self.activeDetectedLanguageID = self.activePrimaryLanguageID
                 self.cancelSilenceTimer()
                 self.cancelVADSilenceTimer()
                 self.resetDraftState()
                 self.lastModernCommittedResultIdentity = nil
+                self.secondaryLastModernCommittedResultIdentity = nil
                 self.setRecognitionBackend(.speechAnalyzer)
 
                 // Initialize Silero VAD engine for draft confidence / silence scoring only.
@@ -1835,13 +1973,35 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
                         for try await result in transcriber.results {
                             self?.captureQueue.async { [weak self] in
                                 guard let self, self.acceptsModernResult(for: modernEpoch) else { return }
-                                self.processModernRecognitionResult(result, epoch: modernEpoch)
+                                self.processModernRecognitionResult(result, epoch: modernEpoch, isPrimary: true)
                             }
                         }
                     } catch is CancellationError {
                         return
                     } catch {
                         self?.fallbackFromSpeechAnalyzer(error, epoch: modernEpoch)
+                    }
+                }
+
+                if let secondaryTranscriber {
+                    self.secondaryModernSpeechResultTask = Task { [weak self] in
+                        do {
+                            for try await result in secondaryTranscriber.results {
+                                self?.captureQueue.async { [weak self] in
+                                    guard let self, self.acceptsModernResult(for: modernEpoch) else { return }
+                                    self.processModernRecognitionResult(result, epoch: modernEpoch, isPrimary: false)
+                                }
+                            }
+                        } catch is CancellationError {
+                            return
+                        } catch {
+                            // Clear secondary track state below so the primary track continues cleanly.
+                        }
+                        guard !Task.isCancelled else { return }
+                        self?.captureQueue.async { [weak self] in
+                            guard let self, self.acceptsModernResult(for: modernEpoch) else { return }
+                            self.resetSecondaryModernTrackAfterExit()
+                        }
                     }
                 }
 
@@ -1861,15 +2021,17 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
 
     @available(macOS 26.0, *)
     private func ensureSpeechAnalyzerAssetsIfNeeded(
-        for transcriber: SpeechTranscriber,
-        locale: Locale
+        for modules: [(transcriber: SpeechTranscriber, locale: Locale)]
     ) async throws {
         let installedLocales = await Set(SpeechTranscriber.installedLocales.map(\.identifier))
-        if installedLocales.contains(locale.identifier) {
+        let missingTranscribers = modules
+            .filter { !installedLocales.contains($0.locale.identifier) }
+            .map(\.transcriber)
+        guard missingTranscribers.isEmpty == false else {
             return
         }
 
-        if let installer = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+        if let installer = try await AssetInventory.assetInstallationRequest(supporting: missingTranscribers) {
             try await installer.downloadAndInstall()
         }
     }
@@ -1879,7 +2041,10 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
         modernAnalyzerTask = nil
         modernResultsTask?.cancel()
         modernResultsTask = nil
+        secondaryModernSpeechResultTask?.cancel()
+        secondaryModernSpeechResultTask = nil
         lastModernCommittedResultIdentity = nil
+        secondaryLastModernCommittedResultIdentity = nil
         setRecognitionBackend(.legacy)
         modernAudioConverter = nil
         modernAudioConverterInputSignature = nil
@@ -1894,6 +2059,7 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
             let analyzer = speechAnalyzerState as? SpeechAnalyzer
             speechAnalyzerState = nil
             speechTranscriberState = nil
+            secondarySpeechTranscriberState = nil
             analyzerInputFormat = nil
 
             if let analyzer {
@@ -1901,6 +2067,56 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
                     await analyzer.cancelAndFinishNow()
                 }
             }
+        }
+    }
+
+    private func cancelLegacySpeechResources() {
+        secondaryRecognitionGeneration &+= 1
+        recognitionRequest?.endAudio()
+        recognitionTask?.cancel()
+        recognitionTask = nil
+        recognitionRequest = nil
+        speechRecognizer = nil
+        legacyPrimaryTaskStartUptime = nil
+        cancelSecondaryLegacySpeechResources()
+    }
+
+    private func cancelSecondaryLegacySpeechResources() {
+        secondaryRecognitionGeneration &+= 1
+        secondaryRecognitionRequest?.endAudio()
+        secondaryRecognitionTask?.cancel()
+        secondaryRecognitionTask = nil
+        secondaryRecognitionRequest = nil
+        secondarySpeechRecognizer = nil
+        secondaryCommittedSegmentCount = 0
+        secondaryCommittedAudioBoundaryTime = nil
+        secondaryLatestSegments = []
+        secondaryLatestFormattedText = ""
+        legacySecondaryTaskStartUptime = nil
+        if activeLegacyTrackIsPrimary == false {
+            cancelSilenceTimer()
+            cancelVADSilenceTimer()
+            activeLegacyTrackIsPrimary = true
+            activeDetectedLanguageID = activePrimaryLanguageID
+            bilingualArbiter.reset()
+            resetDraftState()
+        }
+    }
+
+    private func resetSecondaryModernTrackAfterExit() {
+        secondaryModernSpeechResultTask = nil
+        secondarySpeechTranscriberState = nil
+        secondaryModernCommittedPrefixText = ""
+        secondaryLastModernCommittedResultIdentity = nil
+        if activeModernTrackIsPrimary == false {
+            cancelSilenceTimer()
+            cancelVADSilenceTimer()
+            latestModernText = ""
+            latestModernTimedText = nil
+            activeModernTrackIsPrimary = true
+            activeDetectedLanguageID = activePrimaryLanguageID
+            bilingualArbiter.reset()
+            resetDraftState()
         }
     }
 
@@ -1983,6 +2199,8 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
         latestModernText = ""
         latestModernTimedText = nil
         modernCommittedPrefixText = ""
+        secondaryModernCommittedPrefixText = ""
+        activeModernTrackIsPrimary = true
     }
 
     private func resetLegacyTranscriptionState() {
@@ -1990,6 +2208,11 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
         self.committedAudioBoundaryTime = nil
         latestSegments = []
         latestFormattedText = ""
+        secondaryCommittedSegmentCount = 0
+        secondaryCommittedAudioBoundaryTime = nil
+        secondaryLatestSegments = []
+        secondaryLatestFormattedText = ""
+        activeLegacyTrackIsPrimary = true
     }
 
     private func startMicrophoneCapture(deviceUniqueID: String) throws {
@@ -2259,6 +2482,7 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
         guard let captureSampleInterval else {
             legacyRecognitionSampleMapping?.invalidate()
             recognitionRequest.append(recognizerBuffer)
+            secondaryRecognitionRequest?.append(processingBuffer)
             return
         }
 
@@ -2283,6 +2507,7 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
         // Always forward audio to the recognizer — VAD is used only
         // for silence-commit timing, not to gate the audio stream.
         recognitionRequest.append(recognizerBuffer)
+        secondaryRecognitionRequest?.append(processingBuffer)
     }
 
     private func appendCorrectionAudioBuffer(_ processingBuffer: AVAudioPCMBuffer) {
@@ -2412,7 +2637,8 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
         audioWAVData: Data?,
         audioProvenance: RecognizedAudioProvenance? = nil,
         modernRecognitionEpoch: Int? = nil,
-        modernTimedText: ModernSpeechTextSnapshot? = nil
+        modernTimedText: ModernSpeechTextSnapshot? = nil,
+        detectedLanguageID: String? = nil
     ) -> CommittedEmission {
         let deliveryToken = makeCommittedEmissionDeliveryToken(
             audioWAVData: audioWAVData,
@@ -2424,6 +2650,7 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
             audioWAVData: audioWAVData,
             audioProvenance: audioProvenance,
             modernTimedText: modernTimedText,
+            detectedLanguageID: detectedLanguageID,
             deliveryToken: deliveryToken
         )
     }
@@ -2791,7 +3018,8 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
         text: String,
         promotionSegmentID: UUID?,
         audioWAVData: Data?,
-        audioProvenance: RecognizedAudioProvenance? = nil
+        audioProvenance: RecognizedAudioProvenance? = nil,
+        detectedLanguageID: String? = nil
     ) -> Bool {
         let handler = transcriptHandler
         guard let handler else {
@@ -2803,7 +3031,8 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
                 text: text,
                 promotionSegmentID: promotionSegmentID,
                 audioWAVData: audioWAVData,
-                audioProvenance: audioProvenance
+                audioProvenance: audioProvenance,
+                detectedLanguageID: detectedLanguageID
             )
         )
         return true
@@ -2813,7 +3042,8 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
     private func emitRecognizedText(
         _ text: String,
         promotionSegmentID: UUID? = nil,
-        audioWAVData: Data? = nil
+        audioWAVData: Data? = nil,
+        detectedLanguageID: String? = nil
     ) {
         let sentenceTexts = splitCommittedEmissionUnits(in: text)
 
@@ -2822,7 +3052,8 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
                 RecognizedSentence(
                     text: sentenceText,
                     promotionSegmentID: index == 0 ? promotionSegmentID : nil,
-                    audioWAVData: audioWAVData
+                    audioWAVData: audioWAVData,
+                    detectedLanguageID: detectedLanguageID
                 )
             )
         }
@@ -2904,7 +3135,8 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
                 text: preparedText,
                 promotionSegmentID: pendingPromotionID,
                 audioWAVData: audioWAVData,
-                audioProvenance: sentenceProvenance
+                audioProvenance: sentenceProvenance,
+                detectedLanguageID: emission.detectedLanguageID
             ) {
                 rememberCommittedSentence(preparedText)
             }
@@ -3325,15 +3557,19 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
         return (committedRawText, remainingRawText)
     }
 
-    private func pendingModernText(from snapshot: ModernSpeechTextSnapshot) -> ModernSpeechTextSnapshot {
+    private func pendingModernText(
+        from snapshot: ModernSpeechTextSnapshot,
+        committedPrefixText: String? = nil
+    ) -> ModernSpeechTextSnapshot {
         let fullText = snapshot.text
-        guard modernCommittedPrefixText.isEmpty == false else { return snapshot }
-        if fullText.hasPrefix(modernCommittedPrefixText) {
-            let prefixLength = modernCommittedPrefixText.utf16.count
+        let activeCommittedPrefixText = committedPrefixText ?? modernCommittedPrefixText
+        guard activeCommittedPrefixText.isEmpty == false else { return snapshot }
+        if fullText.hasPrefix(activeCommittedPrefixText) {
+            let prefixLength = activeCommittedPrefixText.utf16.count
             return trimmedModernSlice(snapshot, relativeRange: prefixLength..<snapshot.utf16Count)
         }
 
-        let committedSentences = splitRecognizedSentences(in: modernCommittedPrefixText)
+        let committedSentences = splitRecognizedSentences(in: activeCommittedPrefixText)
         let nsFullText = fullText as NSString
         let fullSentenceRanges = sentenceRanges(in: nsFullText)
         let fullSentences = fullSentenceRanges.map {
@@ -3456,31 +3692,105 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
         return NSRange(location: startLocation, length: max(0, endLocation - startLocation))
     }
 
-    private func processRecognitionResult(_ result: SFSpeechRecognitionResult) {
-        lastRecognitionResultTime = Date()
-        // The recognizer is delivering again — forget any earlier failures.
-        consecutiveRecognitionFailures = 0
+    private func processRecognitionResult(
+        _ result: SFSpeechRecognitionResult,
+        isPrimary: Bool = true
+    ) {
         let transcription = result.bestTranscription
         let segments = transcription.segments
         let formattedText = transcription.formattedString as NSString
-        var committedEmissions: [CommittedEmission] = []
+        let isDualTrack = secondaryRecognitionTask != nil
 
-        // Always save the latest transcript so the silence timer can commit it
-        latestSegments = segments
-        latestFormattedText = formattedText
+        alignCommittedSegmentCount(to: segments, isPrimary: isPrimary)
+        let trackCommittedCount = isPrimary ? committedSegmentCount : secondaryCommittedSegmentCount
 
-        alignCommittedSegmentCount(to: segments)
-
-        guard committedSegmentCount < segments.count else {
-            cancelSilenceTimer()
+        guard trackCommittedCount < segments.count else {
+            if !isDualTrack || activeLegacyTrackIsPrimary == isPrimary {
+                cancelSilenceTimer()
+            }
             // The task has no more pending text. If it just finished, restart it.
-            if result.isFinal { restartRecognitionTask() }
+            if result.isFinal {
+                if isPrimary {
+                    restartRecognitionTask()
+                } else {
+                    restartSecondaryRecognitionTask()
+                }
+            }
             return
         }
 
-        var sentenceStartIndex = committedSegmentCount
+        if isDualTrack {
+            let pendingRange = emittedTextRange(
+                in: formattedText,
+                segments: segments,
+                from: trackCommittedCount,
+                to: segments.count - 1
+            )
+            let pendingText = formattedText.substring(with: pendingRange)
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let pendingSegments = segments[trackCommittedCount..<segments.count]
+            let avgConfidence = pendingSegments.isEmpty
+                ? 0.0
+                : Double(pendingSegments.map(\.confidence).reduce(0, +)) / Double(pendingSegments.count)
+            let candidateLanguageID = isPrimary
+                ? (activePrimaryLanguageID ?? "")
+                : (activeSecondaryLanguageID ?? "")
+            let trackUptimeOffset = (isPrimary ? legacyPrimaryTaskStartUptime : legacySecondaryTaskStartUptime) ?? 0
+            let candidate = BilingualRecognitionCandidate(
+                languageID: candidateLanguageID,
+                text: pendingText,
+                averageConfidence: avgConfidence,
+                isFinal: result.isFinal,
+                startSeconds: pendingSegments.first.map { trackUptimeOffset + $0.timestamp },
+                endSeconds: pendingSegments.last.map { trackUptimeOffset + $0.timestamp + $0.duration },
+                isPrimary: isPrimary
+            )
 
-        for index in committedSegmentCount..<segments.count {
+            guard let winner = bilingualArbiter.ingest(candidate) else {
+                if result.isFinal {
+                    if isPrimary {
+                        restartRecognitionTask()
+                    } else {
+                        restartSecondaryRecognitionTask()
+                    }
+                }
+                return
+            }
+
+            if activeLegacyTrackIsPrimary != isPrimary {
+                resetDraftState()
+                activeLegacyTrackIsPrimary = isPrimary
+            }
+            activeDetectedLanguageID = winner.languageID.isEmpty ? activePrimaryLanguageID : winner.languageID
+        } else {
+            if !activeLegacyTrackIsPrimary {
+                resetDraftState()
+            }
+            activeLegacyTrackIsPrimary = true
+            activeDetectedLanguageID = activePrimaryLanguageID
+        }
+
+        lastRecognitionResultTime = Date()
+        if isPrimary {
+            // The recognizer is delivering again — forget any earlier failures.
+            consecutiveRecognitionFailures = 0
+        }
+        var committedEmissions: [CommittedEmission] = []
+
+        // Save each track's latest transcript separately so silence commits read the active track.
+        if isPrimary {
+            latestSegments = segments
+            latestFormattedText = formattedText
+        } else {
+            secondaryLatestSegments = segments
+            secondaryLatestFormattedText = formattedText
+        }
+
+        let effectiveLanguageID = activeDetectedLanguageID ?? activePrimaryLanguageID
+        var sentenceStartIndex = trackCommittedCount
+
+        for index in trackCommittedCount..<segments.count {
             let segment = segments[index]
             let nextPauseDuration: TimeInterval?
 
@@ -3544,20 +3854,29 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
                 let segmentTimings = segments[sentenceStartIndex...commitEndIndex].map {
                     LegacySpeechSegmentTiming(timestamp: $0.timestamp, duration: $0.duration)
                 }
-                let audioProvenance = legacyRecognitionSampleMapping?.provenance(for: segmentTimings)
+                let audioProvenance = isPrimary
+                    ? legacyRecognitionSampleMapping?.provenance(for: segmentTimings)
+                    : nil
                 committedEmissions.append(
                     makeCommittedEmission(
                         text: sentenceText,
                         promotionSegmentID: committedDraftID,
                         audioWAVData: audioWAVData,
-                        audioProvenance: audioProvenance
+                        audioProvenance: audioProvenance,
+                        detectedLanguageID: effectiveLanguageID
                     )
                 )
             }
 
-            committedAudioBoundaryTime = segmentEndTime(for: segments[commitEndIndex])
+            let boundaryEndTime = segmentEndTime(for: segments[commitEndIndex])
             sentenceStartIndex = commitEndIndex + 1
-            committedSegmentCount = sentenceStartIndex
+            if isPrimary {
+                committedAudioBoundaryTime = boundaryEndTime
+                committedSegmentCount = sentenceStartIndex
+            } else {
+                secondaryCommittedAudioBoundaryTime = boundaryEndTime
+                secondaryCommittedSegmentCount = sentenceStartIndex
+            }
             resetDraftState()
 
             // If we consumed all remaining segments (tail absorption or final boundary),
@@ -3565,14 +3884,16 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
             if commitEndIndex >= segments.count - 1 { break }
         }
 
-        let shouldClearDraftAfterCommit = committedSegmentCount >= segments.count
+        let updatedCommittedCount = isPrimary ? committedSegmentCount : secondaryCommittedSegmentCount
+        let shouldClearDraftAfterCommit = updatedCommittedCount >= segments.count
 
         // Emit draft update for the uncommitted tail
-        if committedSegmentCount < segments.count {
+        if updatedCommittedCount < segments.count {
             emitDraftUpdate(
-                draftRange: committedSegmentCount..<segments.count,
+                draftRange: updatedCommittedCount..<segments.count,
                 allSegments: segments,
-                formattedText: formattedText
+                formattedText: formattedText,
+                detectedLanguageID: effectiveLanguageID
             )
             // Schedule a silence-based commit: if no new ASR result arrives within
             // silenceCommitDeadlineMs, the user has paused → commit whatever we have.
@@ -3597,7 +3918,11 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
         // more callbacks — new audio is silently ignored. Restart immediately so
         // recognition continues without interruption.
         if result.isFinal {
-            restartRecognitionTask()
+            if isPrimary {
+                restartRecognitionTask()
+            } else {
+                restartSecondaryRecognitionTask()
+            }
         }
     }
 
@@ -3615,6 +3940,10 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
         // Cleanly end the old request before discarding it.
         recognitionRequest?.endAudio()
         recognitionTask?.cancel()
+        legacyPrimaryTaskStartUptime = nil
+        secondaryRecognitionRequest?.endAudio()
+        secondaryRecognitionTask?.cancel()
+        legacySecondaryTaskStartUptime = nil
         cancelSilenceTimer()
         cancelVADSilenceTimer()
         vadEngine?.reset()
@@ -3627,10 +3956,33 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
             requiresOnDeviceRecognition: recognizer.supportsOnDeviceRecognition
         )
 
-        let task = recognizer.recognitionTask(with: request, resultHandler: makeRecognitionHandler())
+        let task = recognizer.recognitionTask(
+            with: request,
+            resultHandler: makeRecognitionHandler(isPrimary: true)
+        )
 
         recognitionRequest = request
         recognitionTask = task
+        legacyPrimaryTaskStartUptime = ProcessInfo.processInfo.systemUptime
+
+        if let secRecognizer = secondarySpeechRecognizer,
+           secRecognizer.isAvailable,
+           secRecognizer.supportsOnDeviceRecognition {
+            let secRequest = makeRecognitionRequest(requiresOnDeviceRecognition: true)
+            let secTask = secRecognizer.recognitionTask(
+                with: secRequest,
+                resultHandler: makeRecognitionHandler(isPrimary: false)
+            )
+            secondaryRecognitionRequest = secRequest
+            secondaryRecognitionTask = secTask
+            legacySecondaryTaskStartUptime = ProcessInfo.processInfo.systemUptime
+        } else {
+            secondaryRecognitionRequest = nil
+            secondaryRecognitionTask = nil
+            secondarySpeechRecognizer = nil
+            legacySecondaryTaskStartUptime = nil
+        }
+
         legacyRecognitionSampleMapping = makeLegacyRecognitionSampleMapping()
         // Reset the converter — new request may have a different nativeAudioFormat.
         resetAudioProcessingState()
@@ -3638,6 +3990,43 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
         resetModernTranscriptionState()
         resetDraftState()
         Task { await emitPartialDraft(nil) }
+    }
+
+    private func restartSecondaryRecognitionTask() {
+        guard let secRecognizer = secondarySpeechRecognizer,
+              secRecognizer.isAvailable,
+              secRecognizer.supportsOnDeviceRecognition else {
+            cancelSecondaryLegacySpeechResources()
+            return
+        }
+
+        secondaryRecognitionRequest?.endAudio()
+        secondaryRecognitionTask?.cancel()
+        legacySecondaryTaskStartUptime = nil
+        secondaryRecognitionGeneration &+= 1
+
+        secondaryCommittedSegmentCount = 0
+        secondaryCommittedAudioBoundaryTime = nil
+        secondaryLatestSegments = []
+        secondaryLatestFormattedText = ""
+
+        if !activeLegacyTrackIsPrimary {
+            cancelSilenceTimer()
+            cancelVADSilenceTimer()
+            activeLegacyTrackIsPrimary = true
+            activeDetectedLanguageID = activePrimaryLanguageID
+            resetDraftState()
+            Task { await emitPartialDraft(nil) }
+        }
+
+        let secRequest = makeRecognitionRequest(requiresOnDeviceRecognition: true)
+        let secTask = secRecognizer.recognitionTask(
+            with: secRequest,
+            resultHandler: makeRecognitionHandler(isPrimary: false)
+        )
+        secondaryRecognitionRequest = secRequest
+        secondaryRecognitionTask = secTask
+        legacySecondaryTaskStartUptime = ProcessInfo.processInfo.systemUptime
     }
 
     private func resetRecognitionFailureState() {
@@ -3708,11 +4097,14 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
     /// off and are eventually surfaced instead of retried forever — see
     /// `handleRecognitionFailure`. Fatal configuration errors (permission denied,
     /// unsupported locale) propagate to the UI so the user knows why things stopped.
-    private func makeRecognitionHandler() -> (SFSpeechRecognitionResult?, Error?) -> Void {
+    private func makeRecognitionHandler(
+        isPrimary: Bool = true
+    ) -> (SFSpeechRecognitionResult?, Error?) -> Void {
         // Capture the epoch at handler-creation time. Any callback arriving
         // after a restart (which advances recognitionEpoch) will be discarded,
         // preventing stale isFinal results from replaying committed sentences.
         let epoch = recognitionEpoch
+        let secondaryGeneration = secondaryRecognitionGeneration
         return { [weak self] result, error in
             if let error {
                 let nsError = error as NSError
@@ -3726,21 +4118,38 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
                 if disposition == .ignore { return }
 
                 self?.captureQueue.async { [weak self] in
-                    guard let self, self.speechRecognizer != nil,
-                          self.recognitionEpoch == epoch else { return }
+                    guard let self, self.recognitionEpoch == epoch else { return }
+                    if isPrimary {
+                        guard self.speechRecognizer != nil else { return }
+                    } else {
+                        guard self.secondarySpeechRecognizer != nil,
+                              self.secondaryRecognitionGeneration == secondaryGeneration else { return }
+                    }
 
                     switch disposition {
                     case .ignore:
                         break
                     case .restartImmediately:
                         // Code 1110 is a normal "no speech detected" timeout.
-                        self.restartRecognitionTask()
+                        if isPrimary {
+                            self.restartRecognitionTask()
+                        } else {
+                            self.restartSecondaryRecognitionTask()
+                        }
                     case .stopAndSurface:
-                        // An exhausted Apple server quota. Retrying only produces more
-                        // rejected requests, so fail fast and tell the user.
-                        self.stopRecognitionAndSurface(error)
+                        if isPrimary {
+                            // An exhausted Apple server quota. Retrying only produces more
+                            // rejected requests, so fail fast and tell the user.
+                            self.stopRecognitionAndSurface(error)
+                        } else {
+                            self.cancelSecondaryLegacySpeechResources()
+                        }
                     case .retryWithBackoff:
-                        self.handleRecognitionFailure(error)
+                        if isPrimary {
+                            self.handleRecognitionFailure(error)
+                        } else {
+                            self.restartSecondaryRecognitionTask()
+                        }
                     }
                 }
                 return
@@ -3749,32 +4158,148 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
             guard let result else { return }
             self?.captureQueue.async { [weak self] in
                 guard let self, self.recognitionEpoch == epoch else { return }
-                self.processRecognitionResult(result)
+                if !isPrimary, self.secondaryRecognitionGeneration != secondaryGeneration {
+                    return
+                }
+                self.processRecognitionResult(result, isPrimary: isPrimary)
             }
         }
     }
 
     @available(macOS 26.0, *)
-    private func processModernRecognitionResult(_ result: SpeechTranscriber.Result, epoch: Int) {
+    private func processModernRecognitionResult(
+        _ result: SpeechTranscriber.Result,
+        epoch: Int,
+        isPrimary: Bool = true
+    ) {
         guard acceptsModernResult(for: epoch) else { return }
         let now = Date()
-        lastRecognitionResultTime = now
         let resultSnapshot = ModernSpeechTextSnapshot(
             attributedText: result.text,
             mapping: modernRecognitionSampleMapping
         )
-        let pendingSnapshot = pendingModernText(from: resultSnapshot)
+        let trackCommittedPrefix = isPrimary ? modernCommittedPrefixText : secondaryModernCommittedPrefixText
+        let pendingSnapshot = pendingModernText(
+            from: resultSnapshot,
+            committedPrefixText: trackCommittedPrefix
+        )
         let pendingRawText = pendingSnapshot.text
         let text = pendingRawText
+        let isDualTrack = secondarySpeechTranscriberState != nil
+
+        if isDualTrack {
+            let candidateLanguageID = isPrimary
+                ? (activePrimaryLanguageID ?? "")
+                : (activeSecondaryLanguageID ?? "")
+
+            if text.isEmpty {
+                let candidate = BilingualRecognitionCandidate(
+                    languageID: candidateLanguageID,
+                    text: "",
+                    averageConfidence: 0,
+                    isFinal: result.isFinal,
+                    startSeconds: nil,
+                    endSeconds: nil,
+                    isPrimary: isPrimary
+                )
+                _ = bilingualArbiter.ingest(candidate)
+
+                if result.isFinal {
+                    let identity = modernResultIdentity(for: result)
+                    if isPrimary {
+                        guard identity != lastModernCommittedResultIdentity else { return }
+                        lastModernCommittedResultIdentity = identity
+                        modernCommittedPrefixText = ""
+                    } else {
+                        guard identity != secondaryLastModernCommittedResultIdentity else { return }
+                        secondaryLastModernCommittedResultIdentity = identity
+                        secondaryModernCommittedPrefixText = ""
+                    }
+                    if bilingualArbiter.lastWinningIsPrimary == isPrimary
+                        || bilingualArbiter.lastWinningIsPrimary == nil {
+                        cancelSilenceTimer()
+                        cancelVADSilenceTimer()
+                        latestModernText = ""
+                        latestModernTimedText = nil
+                        resetDraftState()
+                        scheduleModernPartialDraft(nil, recognitionEpoch: epoch)
+                    }
+                } else if bilingualArbiter.lastWinningIsPrimary == isPrimary
+                            || bilingualArbiter.lastWinningIsPrimary == nil {
+                    latestModernText = ""
+                    latestModernTimedText = nil
+                    cancelSilenceTimer()
+                    cancelVADSilenceTimer()
+                    scheduleModernPartialDraft(nil, recognitionEpoch: epoch)
+                }
+                return
+            }
+
+            let fallbackRange = transcriberTimeRange(result.text)
+            let effectiveRange = (result.range.start.seconds.isFinite && CMTimeRangeGetEnd(result.range).seconds.isFinite)
+                ? result.range
+                : fallbackRange
+            let startSeconds = effectiveRange.flatMap { $0.start.seconds.isFinite ? $0.start.seconds : nil }
+            let endSeconds = effectiveRange.flatMap {
+                let end = CMTimeRangeGetEnd($0).seconds
+                return end.isFinite ? end : nil
+            }
+            let candidate = BilingualRecognitionCandidate(
+                languageID: candidateLanguageID,
+                text: text,
+                averageConfidence: Double(transcriberAverageConfidence(result.text)),
+                isFinal: result.isFinal,
+                startSeconds: startSeconds,
+                endSeconds: endSeconds,
+                isPrimary: isPrimary
+            )
+
+            guard let winner = bilingualArbiter.ingest(candidate) else {
+                if result.isFinal {
+                    let identity = modernResultIdentity(for: result)
+                    if isPrimary {
+                        lastModernCommittedResultIdentity = identity
+                        modernCommittedPrefixText = ""
+                    } else {
+                        secondaryLastModernCommittedResultIdentity = identity
+                        secondaryModernCommittedPrefixText = ""
+                    }
+                }
+                return
+            }
+
+            if activeModernTrackIsPrimary != isPrimary {
+                resetDraftState()
+                activeModernTrackIsPrimary = isPrimary
+            }
+            activeDetectedLanguageID = winner.languageID.isEmpty ? activePrimaryLanguageID : winner.languageID
+        } else {
+            if !activeModernTrackIsPrimary {
+                resetDraftState()
+            }
+            activeModernTrackIsPrimary = true
+            activeDetectedLanguageID = activePrimaryLanguageID
+        }
+
+        lastRecognitionResultTime = now
+        let effectiveLanguageID = activeDetectedLanguageID ?? activePrimaryLanguageID
 
         if result.isFinal {
             let identity = modernResultIdentity(for: result)
-            guard identity != lastModernCommittedResultIdentity else { return }
-            lastModernCommittedResultIdentity = identity
+            if isPrimary {
+                guard identity != lastModernCommittedResultIdentity else { return }
+                lastModernCommittedResultIdentity = identity
+                modernCommittedPrefixText = ""
+            } else {
+                guard identity != secondaryLastModernCommittedResultIdentity else { return }
+                secondaryLastModernCommittedResultIdentity = identity
+                secondaryModernCommittedPrefixText = ""
+            }
 
             cancelSilenceTimer()
             cancelVADSilenceTimer()
-            resetModernTranscriptionState()
+            latestModernText = ""
+            latestModernTimedText = nil
             let committedDraftID = currentDraftId
             resetDraftState()
 
@@ -3785,7 +4310,8 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
                     promotionSegmentID: committedDraftID,
                     audioWAVData: audioWAVData,
                     modernRecognitionEpoch: epoch,
-                    modernTimedText: pendingSnapshot
+                    modernTimedText: pendingSnapshot,
+                    detectedLanguageID: effectiveLanguageID
                 )
                 Task { [committedEmission] in
                     await emitCommittedSequence(
@@ -3825,7 +4351,11 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
 
             cancelSilenceTimer()
             cancelVADSilenceTimer()
-            modernCommittedPrefixText += split.committed.text
+            if isPrimary {
+                modernCommittedPrefixText += split.committed.text
+            } else {
+                secondaryModernCommittedPrefixText += split.committed.text
+            }
             latestModernText = split.remaining.text
             latestModernTimedText = split.remaining
             let committedDraftID = currentDraftId
@@ -3836,7 +4366,8 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
                 promotionSegmentID: committedDraftID,
                 audioWAVData: audioWAVData,
                 modernRecognitionEpoch: epoch,
-                modernTimedText: split.committed
+                modernTimedText: split.committed,
+                detectedLanguageID: effectiveLanguageID
             )
             Task { [committedEmission] in
                 await emitCommittedSequence(
@@ -3847,7 +4378,12 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
             return
         }
 
-        emitDraftUpdate(from: result, text: text, recognitionEpoch: epoch)
+        emitDraftUpdate(
+            from: result,
+            text: text,
+            recognitionEpoch: epoch,
+            detectedLanguageID: effectiveLanguageID
+        )
         scheduleSilenceCommit()
     }
 
@@ -3929,12 +4465,13 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
     }
 
     private var activeLanguageCode: String? {
-        guard let activeLocaleIdentifier else {
+        let languageSource = activeDetectedLanguageID ?? activeLocaleIdentifier
+        guard let languageSource else {
             return nil
         }
 
         let separators = CharacterSet(charactersIn: "-_")
-        return activeLocaleIdentifier
+        return languageSource
             .components(separatedBy: separators)
             .first?
             .lowercased()
@@ -3944,7 +4481,8 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
     private func emitDraftUpdate(
         from result: SpeechTranscriber.Result,
         text: String,
-        recognitionEpoch: Int
+        recognitionEpoch: Int,
+        detectedLanguageID: String? = nil
     ) {
         let now = Date()
         observeDraftText(text, at: now)
@@ -3982,7 +4520,8 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
             boundaryScore: boundaryScore,
             chunkScore: chunkScore,
             vadProbability: lastVADProbability,
-            words: []
+            words: [],
+            detectedLanguageID: detectedLanguageID
         )
 
         scheduleModernPartialDraft(draft, recognitionEpoch: recognitionEpoch)
@@ -4184,7 +4723,12 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
                 return
             }
 
-            modernCommittedPrefixText += committedSnapshot.text
+            let effectiveLanguageID = activeDetectedLanguageID ?? activePrimaryLanguageID
+            if activeModernTrackIsPrimary {
+                modernCommittedPrefixText += committedSnapshot.text
+            } else {
+                secondaryModernCommittedPrefixText += committedSnapshot.text
+            }
             latestModernText = remainingSnapshot.text
             latestModernTimedText = remainingSnapshot
             let committedDraftID = currentDraftId
@@ -4195,7 +4739,8 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
                 promotionSegmentID: committedDraftID,
                 audioWAVData: audioWAVData,
                 modernRecognitionEpoch: recognitionEpoch,
-                modernTimedText: committedSnapshot
+                modernTimedText: committedSnapshot,
+                detectedLanguageID: effectiveLanguageID
             )
             Task { [committedEmission] in
                 await emitCommittedSequence(
@@ -4206,12 +4751,14 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
             return
         }
 
-        let segments = latestSegments
-        let formattedText = latestFormattedText
+        let isPrimary = activeLegacyTrackIsPrimary
+        let segments = isPrimary ? latestSegments : secondaryLatestSegments
+        let formattedText = isPrimary ? latestFormattedText : secondaryLatestFormattedText
+        let trackCommittedCount = isPrimary ? committedSegmentCount : secondaryCommittedSegmentCount
 
-        guard committedSegmentCount < segments.count else { return }
+        guard trackCommittedCount < segments.count else { return }
 
-        let pendingStartIndex = committedSegmentCount
+        let pendingStartIndex = trackCommittedCount
         let pendingSegments = Array(segments[pendingStartIndex...])
         if let delayMs = requiredCommitDelayMs(trigger: trigger, pendingSegments: pendingSegments) {
             scheduleSilenceCommit(trigger: trigger, afterMs: delayMs)
@@ -4219,28 +4766,37 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
         }
 
         let lastIdx = segments.count - 1
-        let currentRange = combinedRange(for: segments, from: committedSegmentCount, to: lastIdx)
+        let currentRange = combinedRange(for: segments, from: trackCommittedCount, to: lastIdx)
         let sentenceText = (formattedText.substring(with: currentRange) as String)
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let committedDraftID = currentDraftId
 
-        committedAudioBoundaryTime = segmentEndTime(for: segments[lastIdx])
-        committedSegmentCount = segments.count
+        let boundaryEndTime = segmentEndTime(for: segments[lastIdx])
+        if isPrimary {
+            committedAudioBoundaryTime = boundaryEndTime
+            committedSegmentCount = segments.count
+        } else {
+            secondaryCommittedAudioBoundaryTime = boundaryEndTime
+            secondaryCommittedSegmentCount = segments.count
+        }
         resetDraftState()
         if sentenceText.isEmpty == false {
             let audioWAVData = finishCorrectionAudio(
-                through: segmentEndTime(for: segments[lastIdx])
+                through: boundaryEndTime
             )
             let segmentTimings = pendingSegments.map {
                 LegacySpeechSegmentTiming(timestamp: $0.timestamp, duration: $0.duration)
             }
-            let audioProvenance = legacyRecognitionSampleMapping?.provenance(for: segmentTimings)
+            let audioProvenance = isPrimary
+                ? legacyRecognitionSampleMapping?.provenance(for: segmentTimings)
+                : nil
             let committedEmission = makeCommittedEmission(
                 text: sentenceText,
                 promotionSegmentID: committedDraftID,
                 audioWAVData: audioWAVData,
-                audioProvenance: audioProvenance
+                audioProvenance: audioProvenance,
+                detectedLanguageID: activeDetectedLanguageID ?? activePrimaryLanguageID
             )
             Task { [committedEmission] in
                 await emitCommittedSequence(
@@ -4281,31 +4837,56 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
         return settleWindowMs - max(elapsedMs, 0)
     }
 
-    private func alignCommittedSegmentCount(to segments: [SFTranscriptionSegment]) {
-        if segments.count < committedSegmentCount {
-            legacyRecognitionSampleMapping?.invalidate()
-            resetLegacyTranscriptionState()
-            resetCorrectionAudioBuffer()
-            resetDraftState()
+    private func alignCommittedSegmentCount(
+        to segments: [SFTranscriptionSegment],
+        isPrimary: Bool = true
+    ) {
+        let trackCommittedCount = isPrimary ? committedSegmentCount : secondaryCommittedSegmentCount
+        let trackBoundaryTime = isPrimary ? committedAudioBoundaryTime : secondaryCommittedAudioBoundaryTime
+
+        if segments.count < trackCommittedCount {
+            if isPrimary {
+                legacyRecognitionSampleMapping?.invalidate()
+                committedSegmentCount = 0
+                committedAudioBoundaryTime = nil
+                latestSegments = []
+                latestFormattedText = ""
+                resetCorrectionAudioBuffer()
+            } else {
+                secondaryCommittedSegmentCount = 0
+                secondaryCommittedAudioBoundaryTime = nil
+                secondaryLatestSegments = []
+                secondaryLatestFormattedText = ""
+            }
+            if activeLegacyTrackIsPrimary == isPrimary {
+                resetDraftState()
+            }
             return
         }
 
-        guard let committedAudioBoundaryTime else {
+        guard let trackBoundaryTime else {
             return
         }
 
         let alignedCount = segments.prefix {
-            segmentEndTime(for: $0) <= committedAudioBoundaryTime + committedBoundaryToleranceSec
+            segmentEndTime(for: $0) <= trackBoundaryTime + committedBoundaryToleranceSec
         }.count
 
-        guard alignedCount != committedSegmentCount else {
+        guard alignedCount != trackCommittedCount else {
             return
         }
 
-        committedSegmentCount = alignedCount
-        self.committedAudioBoundaryTime = nil
-        resetCorrectionAudioBuffer()
-        resetDraftState()
+        if isPrimary {
+            committedSegmentCount = alignedCount
+            committedAudioBoundaryTime = nil
+            resetCorrectionAudioBuffer()
+        } else {
+            secondaryCommittedSegmentCount = alignedCount
+            secondaryCommittedAudioBoundaryTime = nil
+        }
+        if activeLegacyTrackIsPrimary == isPrimary {
+            resetDraftState()
+        }
     }
 
     private func segmentEndTime(for segment: SFTranscriptionSegment) -> TimeInterval {
@@ -4328,7 +4909,8 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
     private func emitDraftUpdate(
         draftRange: Range<Int>,
         allSegments: [SFTranscriptionSegment],
-        formattedText: NSString
+        formattedText: NSString,
+        detectedLanguageID: String? = nil
     ) {
         let now = Date()
         let lastIdx = draftRange.upperBound - 1
@@ -4390,7 +4972,8 @@ final class LiveTranscriptionSession: NSObject, @unchecked Sendable {
             boundaryScore: boundaryScore,
             chunkScore: chunkScore,
             vadProbability: lastVADProbability,
-            words: words
+            words: words,
+            detectedLanguageID: detectedLanguageID
         )
 
         Task { await emitPartialDraft(draft) }

@@ -5,6 +5,91 @@ enum OverlayPanelMetrics {
     static let cornerRadius: CGFloat = 16
 }
 
+struct OverlayLiveTranscriptionStripPresentation: Equatable {
+    let primaryText: String
+    let secondaryText: String?
+    let isDraft: Bool
+
+    static func resolve(
+        state: OverlayPreviewState?,
+        showsOriginal: Bool,
+        showsTranslated: Bool,
+        translatedFirst: Bool
+    ) -> OverlayLiveTranscriptionStripPresentation? {
+        guard let state else { return nil }
+
+        if let draftSource = normalizedText(state.draftSourceText) {
+            if let draftPresentation = resolvePresentation(
+                source: draftSource,
+                translated: normalizedText(state.draftTranslatedText),
+                isDraft: true,
+                showsOriginal: showsOriginal,
+                showsTranslated: showsTranslated,
+                translatedFirst: translatedFirst
+            ) {
+                return draftPresentation
+            }
+        }
+
+        return resolvePresentation(
+            source: normalizedText(state.sourceText),
+            translated: normalizedText(state.translatedText),
+            isDraft: false,
+            showsOriginal: showsOriginal,
+            showsTranslated: showsTranslated,
+            translatedFirst: translatedFirst
+        )
+    }
+
+    private static func resolvePresentation(
+        source: String?,
+        translated: String?,
+        isDraft: Bool,
+        showsOriginal: Bool,
+        showsTranslated: Bool,
+        translatedFirst: Bool
+    ) -> OverlayLiveTranscriptionStripPresentation? {
+        let visibleSource = showsOriginal ? source : nil
+        let visibleTranslated = showsTranslated ? translated : nil
+
+        let primary: String
+        let secondary: String?
+
+        switch (visibleSource, visibleTranslated) {
+        case let (sourceText?, translatedText?):
+            if translatedFirst {
+                primary = translatedText
+                secondary = sourceText
+            } else {
+                primary = sourceText
+                secondary = translatedText
+            }
+        case let (sourceText?, nil):
+            primary = sourceText
+            secondary = nil
+        case let (nil, translatedText?):
+            primary = translatedText
+            secondary = nil
+        case (nil, nil):
+            return nil
+        }
+
+        return OverlayLiveTranscriptionStripPresentation(
+            primaryText: primary,
+            secondaryText: secondary,
+            isDraft: isDraft
+        )
+    }
+
+    private static func normalizedText(_ text: String?) -> String? {
+        guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines),
+              trimmed.isEmpty == false else {
+            return nil
+        }
+        return trimmed
+    }
+}
+
 struct OverlayView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var assistant: AssistantCoordinator
@@ -56,10 +141,17 @@ struct OverlayView: View {
     }
 
     private var assistantReplyContent: some View {
-        AssistantReplyView(
-            assistant: assistant,
-            languageID: model.resolvedInterfaceLanguageID
-        )
+        VStack(spacing: 0) {
+            AssistantReplyView(
+                assistant: assistant,
+                languageID: model.resolvedInterfaceLanguageID
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if let strip = liveTranscriptionStrip {
+                liveTranscriptionFooter(strip)
+            }
+        }
         .padding(.leading, OverlayControlsLayout.contentLeadingInset)
         .padding(.trailing, OverlayHistoryScrollbarLayout.panelWidth + OverlayHistoryScrollbarLayout.contentSpacing)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -70,6 +162,40 @@ struct OverlayView: View {
         )
         .padding(.horizontal, OverlayControlsLayout.outerPadding)
         .padding(.vertical, OverlayControlsLayout.outerPadding)
+    }
+
+    private var liveTranscriptionStrip: OverlayLiveTranscriptionStripPresentation? {
+        OverlayLiveTranscriptionStripPresentation.resolve(
+            state: model.overlayState,
+            showsOriginal: showsOriginalSubtitle,
+            showsTranslated: showsTranslatedSubtitle,
+            translatedFirst: model.overlayStyle.translatedFirst
+        )
+    }
+
+    private func liveTranscriptionFooter(_ strip: OverlayLiveTranscriptionStripPresentation) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Rectangle()
+                .fill(Color.white.opacity(0.10))
+                .frame(height: 1)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(strip.primaryText)
+                    .font(.system(size: min(14, max(12, model.overlayStyle.scaledTranslatedFontSize * 0.6)), weight: .medium))
+                    .foregroundColor(subtitleColor(opacity: strip.isDraft ? 0.72 : 0.92))
+                    .lineLimit(2)
+
+                if let secondary = strip.secondaryText {
+                    Text(secondary)
+                        .font(.system(size: min(12, max(11, model.overlayStyle.scaledSourceFontSize * 0.6))))
+                        .foregroundColor(subtitleColor(opacity: strip.isDraft ? 0.55 : 0.74))
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 
     @ViewBuilder

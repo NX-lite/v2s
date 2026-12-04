@@ -22,8 +22,8 @@ private struct SessionStartupFailure: Error, AppLocalizableError {
 }
 
 private enum AppBuildInfo {
-    static let marketingVersion = "0.3.41"
-    static let buildNumber = "45"
+    static let marketingVersion = "0.3.42"
+    static let buildNumber = "46"
     static let repositoryURLString = "https://github.com/NX-lite/v2s"
     static let repositoryURL = URL(string: repositoryURLString)
 }
@@ -789,6 +789,13 @@ final class AppModel: ObservableObject {
             // would retain it for the session's own lifetime.
             let sessionID = ObjectIdentifier(session)
 
+            let secondaryLocaleIdentifier = sourceLanguageID != targetLanguageID
+                ? speechLocaleIdentifier(for: targetLanguageID)
+                : nil
+            let secondaryLanguageID = sourceLanguageID != targetLanguageID
+                ? targetLanguageID
+                : nil
+
             do {
                 try await session.start(
                     source: source,
@@ -796,21 +803,26 @@ final class AppModel: ObservableObject {
                     interfaceLanguageID: resolvedInterfaceLanguageID,
                     modeConfig: config,
                     contextualStrings: recognitionHints,
+                    primaryLanguageID: sourceLanguageID,
+                    secondaryLocaleIdentifier: secondaryLocaleIdentifier,
+                    secondaryLanguageID: secondaryLanguageID,
                     transcriptHandler: { [weak self] sentence in
                         guard self?.sessionLifecycleGeneration == lifecycleGeneration else { return }
+                        let effectiveSourceLanguageID = sentence.detectedLanguageID ?? sourceLanguageID
                         self?.enqueueRecognizedSentence(
                             sentence,
                             source: source,
-                            sourceLanguageID: sourceLanguageID,
+                            sourceLanguageID: effectiveSourceLanguageID,
                             targetLanguageID: targetLanguageID
                         )
                     },
                     partialHandler: { [weak self] draft in
                         guard self?.sessionLifecycleGeneration == lifecycleGeneration else { return }
+                        let effectiveSourceLanguageID = draft?.detectedLanguageID ?? sourceLanguageID
                         self?.handlePartialDraft(
                             draft,
                             source: source,
-                            sourceLanguageID: sourceLanguageID,
+                            sourceLanguageID: effectiveSourceLanguageID,
                             targetLanguageID: targetLanguageID
                         )
                     },
@@ -3450,12 +3462,16 @@ final class AppModel: ObservableObject {
     }
 
     func assistantTranscriptSnapshot() -> AssistantTranscriptSnapshot {
-        AssistantTranscriptSnapshot(
+        let sources = activeSources.isEmpty ? selectedSources : activeSources
+        let resolvedLanguages = transcriptLanguageIDs(for: sources)
+        let resolvedInputLanguageID = resolvedLanguages.source
+        let resolvedOutputLanguageID = resolvedLanguages.target
+        return AssistantTranscriptSnapshot(
             sourceName: selectedSourceDisplayName,
-            inputLanguageID: inputLanguageID,
-            inputLanguageName: languageName(for: inputLanguageID),
-            outputLanguageID: outputLanguageID,
-            outputLanguageName: languageName(for: outputLanguageID),
+            inputLanguageID: resolvedInputLanguageID,
+            inputLanguageName: languageName(for: resolvedInputLanguageID),
+            outputLanguageID: resolvedOutputLanguageID,
+            outputLanguageName: languageName(for: resolvedOutputLanguageID),
             entries: transcriptEntries.map {
                 AssistantTranscriptEntry(
                     timestamp: $0.timestamp,
@@ -3544,6 +3560,20 @@ final class AppModel: ObservableObject {
 
     func beginCorrectionSessionForTesting() {
         beginCorrectionSession()
+    }
+
+    func shouldTreatAsMissingTranslationForTesting(
+        _ translatedText: String,
+        sourceText: String,
+        sourceLanguageID: String,
+        targetLanguageID: String
+    ) -> Bool {
+        shouldTreatAsMissingTranslation(
+            translatedText,
+            sourceText: sourceText,
+            sourceLanguageID: sourceLanguageID,
+            targetLanguageID: targetLanguageID
+        )
     }
 
     func setSessionResourcePreparationOperationForTesting(
@@ -4590,6 +4620,7 @@ final class AppModel: ObservableObject {
 
     private func translateCaption(_ caption: QueuedCaption) {
         captionTranslationTasks[caption.id]?.cancel()
+        captionTranslationTasks.removeValue(forKey: caption.id)
 
         captionTranslationTasks[caption.id] = Task { @MainActor [weak self] in
             guard let self else {
@@ -4891,7 +4922,43 @@ final class AppModel: ObservableObject {
             return false
         }
 
+        // Preserve code-switched utterances that are already in the target CJK script.
+        if Self.containsTargetCJKScript(sourceText, targetLanguageID: targetLanguageID) {
+            return false
+        }
+
         return comparableSource.count >= Self.sameLanguageTranslationSuppressionMinimumLength
+    }
+
+    private static func containsTargetCJKScript(_ text: String, targetLanguageID: String) -> Bool {
+        let baseLanguage = targetLanguageID
+            .lowercased()
+            .split(whereSeparator: { $0 == "-" || $0 == "_" })
+            .first
+
+        switch baseLanguage {
+        case "zh":
+            return text.unicodeScalars.contains(where: isCJKUnifiedIdeograph)
+        case "ja":
+            return text.unicodeScalars.contains { scalar in
+                (0x3040...0x309F).contains(scalar.value)
+                    || (0x30A0...0x30FF).contains(scalar.value)
+                    || (0x31F0...0x31FF).contains(scalar.value)
+                    || (0xFF66...0xFF9D).contains(scalar.value)
+            }
+        case "ko":
+            return text.unicodeScalars.contains { scalar in
+                (0xAC00...0xD7AF).contains(scalar.value)
+                    || (0x1100...0x11FF).contains(scalar.value)
+                    || (0x3130...0x318F).contains(scalar.value)
+            }
+        default:
+            return false
+        }
+    }
+
+    private static func isCJKUnifiedIdeograph(_ scalar: UnicodeScalar) -> Bool {
+        (0x4E00...0x9FFF).contains(scalar.value) || (0x3400...0x4DBF).contains(scalar.value)
     }
 
     /// Language metadata for a transcript fed by `sources`. A mixed selection has no

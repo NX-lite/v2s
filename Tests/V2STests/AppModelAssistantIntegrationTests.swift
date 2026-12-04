@@ -619,6 +619,114 @@ import Testing
         #expect(model.transcriptEntries.first?.translatedText == "termination translation")
     }
 
+    @Test func snapshotHonorsPerSourceLanguageOverridesWhenUniformAndFallsBackWhenMixed() {
+        let settingsURL = makeSettingsURL()
+        defer { try? FileManager.default.removeItem(at: settingsURL) }
+
+        let primary = InputSource(id: "mic-1", name: "Primary Mic", detail: "Mic 1", category: .microphone)
+        let secondary = InputSource(id: "mic-2", name: "Secondary Mic", detail: "Mic 2", category: .microphone)
+        let model = AppModel(
+            settingsStore: SettingsStore(fileURL: settingsURL),
+            sourceCatalogService: TestSourceCatalogService(microphones: [primary, secondary]),
+            assistant: AssistantCoordinator(settings: configuredAssistantSettings())
+        )
+        model.inputLanguageID = "en"
+        model.outputLanguageID = "zh-Hans"
+        model.selectedSourceID = primary.id
+        model.selectedSourceIDs = [primary.id]
+        model.setLanguageID("ja", for: primary)
+        model.setOutputLanguageID("ko", for: primary)
+
+        let singleSourceSnapshot = model.assistantTranscriptSnapshot()
+        #expect(singleSourceSnapshot.inputLanguageID == "ja")
+        #expect(singleSourceSnapshot.inputLanguageName == model.languageName(for: "ja"))
+        #expect(singleSourceSnapshot.outputLanguageID == "ko")
+        #expect(singleSourceSnapshot.outputLanguageName == model.languageName(for: "ko"))
+
+        model.selectedSourceIDs = [primary.id, secondary.id]
+        model.setLanguageID("ja", for: secondary)
+        model.setOutputLanguageID("ko", for: secondary)
+
+        let sharedOverrideSnapshot = model.assistantTranscriptSnapshot()
+        #expect(sharedOverrideSnapshot.inputLanguageID == "ja")
+        #expect(sharedOverrideSnapshot.outputLanguageID == "ko")
+
+        model.setLanguageID("fr", for: secondary)
+        model.setOutputLanguageID("de", for: secondary)
+
+        let mixedOverrideSnapshot = model.assistantTranscriptSnapshot()
+        #expect(mixedOverrideSnapshot.inputLanguageID == "en")
+        #expect(mixedOverrideSnapshot.outputLanguageID == "zh-Hans")
+    }
+
+    @Test func missingTranslationKeepsAlreadyTargetCJKTextAndFlagsUntranslatedNonCJKText() {
+        let settingsURL = makeSettingsURL()
+        defer { try? FileManager.default.removeItem(at: settingsURL) }
+
+        let model = AppModel(
+            settingsStore: SettingsStore(fileURL: settingsURL),
+            sourceCatalogService: TestSourceCatalogService(),
+            assistant: AssistantCoordinator(settings: configuredAssistantSettings())
+        )
+
+        #expect(
+            model.shouldTreatAsMissingTranslationForTesting(
+                "今天天气真好我们一起去吃午饭吧",
+                sourceText: "今天天气真好我们一起去吃午饭吧",
+                sourceLanguageID: "en",
+                targetLanguageID: "zh-Hans"
+            ) == false
+        )
+        #expect(
+            model.shouldTreatAsMissingTranslationForTesting(
+                "今日はとても良い天気ですね",
+                sourceText: "今日はとても良い天気ですね",
+                sourceLanguageID: "en",
+                targetLanguageID: "ja"
+            ) == false
+        )
+        #expect(
+            model.shouldTreatAsMissingTranslationForTesting(
+                "今天天气真好我们一起去吃午饭吧",
+                sourceText: "今天天气真好我们一起去吃午饭吧",
+                sourceLanguageID: "zh-Hans",
+                targetLanguageID: "ja"
+            ) == true
+        )
+        #expect(
+            model.shouldTreatAsMissingTranslationForTesting(
+                "오늘 날씨가 정말 좋습니다",
+                sourceText: "오늘 날씨가 정말 좋습니다",
+                sourceLanguageID: "en",
+                targetLanguageID: "ko"
+            ) == false
+        )
+        #expect(
+            model.shouldTreatAsMissingTranslationForTesting(
+                "This English sentence was returned untranslated",
+                sourceText: "This English sentence was returned untranslated",
+                sourceLanguageID: "en",
+                targetLanguageID: "zh-Hans"
+            ) == true
+        )
+        #expect(
+            model.shouldTreatAsMissingTranslationForTesting(
+                "This English sentence was returned untranslated",
+                sourceText: "This English sentence was returned untranslated",
+                sourceLanguageID: "en",
+                targetLanguageID: "ja"
+            ) == true
+        )
+        #expect(
+            model.shouldTreatAsMissingTranslationForTesting(
+                "This English sentence was returned untranslated",
+                sourceText: "This English sentence was returned untranslated",
+                sourceLanguageID: "en",
+                targetLanguageID: "ko"
+            ) == true
+        )
+    }
+
     private func makeSettingsURL() -> URL {
         FileManager.default.temporaryDirectory
             .appendingPathComponent("v2s-app-model-assistant-\(UUID().uuidString).json")

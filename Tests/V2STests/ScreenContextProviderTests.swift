@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import Foundation
 import Testing
 @testable import v2s
@@ -79,6 +80,47 @@ import Testing
         #expect(text == nil)
     }
 
+    @Test func visionRecognizerReturnsNilForBlankCGImageWithoutCrashing() async throws {
+        let cgImage = try #require(makeSolidCGImage(width: 8, height: 8))
+
+        let text = await VisionTextRecognizer().recognizeText(from: cgImage)
+
+        #expect(text == nil)
+    }
+
+    @Test func downscaledImagePreservesOriginalWithinLimitAndScalesAspectRatioAboveLimit() throws {
+        let withinLimit = try #require(makeSolidCGImage(width: 1600, height: 900))
+        let unchanged = SystemScreenCapturer.downscaledImage(withinLimit, maxLongestEdge: 1600)
+        #expect(unchanged.width == 1600)
+        #expect(unchanged.height == 900)
+
+        let retina = try #require(makeSolidCGImage(width: 3200, height: 1800))
+        let downscaled = SystemScreenCapturer.downscaledImage(retina, maxLongestEdge: 1600)
+        #expect(downscaled.width == 1600)
+        #expect(downscaled.height == 900)
+
+        let portrait = try #require(makeSolidCGImage(width: 1200, height: 2400))
+        let downscaledPortrait = SystemScreenCapturer.downscaledImage(portrait, maxLongestEdge: 1600)
+        #expect(downscaledPortrait.width == 800)
+        #expect(downscaledPortrait.height == 1600)
+    }
+
+    @Test func imageCapturerSendsFullResolutionCGImageToOCRAndDownscaledPNGToContext() async throws {
+        let fullImage = try #require(makeSolidCGImage(width: 3200, height: 1800))
+        let downscaledPNG = Data([0x89, 0x50, 0x4E, 0x47])
+        let capture = ImageCaptureFake(outcome: .captured(fullImage: fullImage, pngData: downscaledPNG))
+        let recognizer = RecognizerFake(result: "Full-res OCR")
+
+        let context = await ScreenContextProvider(capture: capture, recognizer: recognizer).current()
+
+        #expect(context.pngData == downscaledPNG)
+        #expect(context.ocrText == "Full-res OCR")
+        #expect(context.status == .ready)
+        #expect(await recognizer.receivedCGImage?.width == 3200)
+        #expect(await recognizer.receivedCGImage?.height == 1800)
+        #expect(await recognizer.receivedData == nil)
+    }
+
     @Test func captureFailureSkipsRecognition() async {
         let capture = CaptureFake(outcome: .failed)
         let recognizer = RecognizerFake(result: "unused")
@@ -102,10 +144,34 @@ import Testing
         }
     }
 
+    private actor ImageCaptureFake: ScreenImageCapturing {
+        let outcome: ScreenCaptureImageOutcome
+
+        init(outcome: ScreenCaptureImageOutcome) {
+            self.outcome = outcome
+        }
+
+        func captureCurrentDisplayPNG() async -> ScreenCaptureOutcome {
+            switch outcome {
+            case .captured(_, let pngData):
+                .captured(pngData)
+            case .permissionNeeded:
+                .permissionNeeded
+            case .failed:
+                .failed
+            }
+        }
+
+        func captureCurrentDisplay() async -> ScreenCaptureImageOutcome {
+            outcome
+        }
+    }
+
     private actor RecognizerFake: TextRecognizing {
         let result: String?
         private(set) var callCount = 0
         private(set) var receivedData: Data?
+        private(set) var receivedCGImage: CGImage?
 
         init(result: String?) {
             self.result = result
@@ -116,6 +182,31 @@ import Testing
             receivedData = pngData
             return result
         }
+
+        func recognizeText(from cgImage: CGImage) async -> String? {
+            callCount += 1
+            receivedCGImage = cgImage
+            return result
+        }
+    }
+
+    private func makeSolidCGImage(width: Int, height: Int) -> CGImage? {
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
+        }
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
     }
 
     private func blankPNG() -> Data? {

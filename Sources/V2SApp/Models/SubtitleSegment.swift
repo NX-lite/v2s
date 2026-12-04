@@ -22,6 +22,39 @@ struct DraftSegment: Equatable, Sendable {
     var chunkScore: Float
     var vadProbability: Float
     var words: [WordToken]
+    let detectedLanguageID: String?
+
+    init(
+        segmentId: UUID,
+        sourceText: String,
+        stablePrefixLength: Int,
+        mutableTailText: String,
+        avgConfidence: Float,
+        startMs: Int,
+        lastUpdateMs: Int,
+        silenceMs: Int,
+        stabilityScore: Float,
+        boundaryScore: Float,
+        chunkScore: Float,
+        vadProbability: Float,
+        words: [WordToken],
+        detectedLanguageID: String? = nil
+    ) {
+        self.segmentId = segmentId
+        self.sourceText = sourceText
+        self.stablePrefixLength = stablePrefixLength
+        self.mutableTailText = mutableTailText
+        self.avgConfidence = avgConfidence
+        self.startMs = startMs
+        self.lastUpdateMs = lastUpdateMs
+        self.silenceMs = silenceMs
+        self.stabilityScore = stabilityScore
+        self.boundaryScore = boundaryScore
+        self.chunkScore = chunkScore
+        self.vadProbability = vadProbability
+        self.words = words
+        self.detectedLanguageID = detectedLanguageID
+    }
 
     var stablePrefixText: String {
         String(sourceText.prefix(stablePrefixLength))

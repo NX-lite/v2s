@@ -78,6 +78,7 @@
 		B00000000000000000000120 /* OverlayLayoutEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000121 /* OverlayLayoutEngine.swift */; };
 		B00000000000000000000122 /* OverlayGenieAnimator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000123 /* OverlayGenieAnimator.swift */; };
 		B00000000000000000000124 /* OverlaySourceAttachmentTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000125 /* OverlaySourceAttachmentTracker.swift */; };
+		B00000000000000000000126 /* BilingualSpeechArbiter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00000000000000000000127 /* BilingualSpeechArbiter.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -153,6 +154,7 @@
 		B00000000000000000000121 /* OverlayLayoutEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverlayLayoutEngine.swift; sourceTree = "<group>"; };
 		B00000000000000000000123 /* OverlayGenieAnimator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverlayGenieAnimator.swift; sourceTree = "<group>"; };
 		B00000000000000000000125 /* OverlaySourceAttachmentTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverlaySourceAttachmentTracker.swift; sourceTree = "<group>"; };
+		B00000000000000000000127 /* BilingualSpeechArbiter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BilingualSpeechArbiter.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -262,6 +264,7 @@
 			children = (
 				A00000000000000000000102 /* AssistantCoordinator.swift */,
 				A00000000000000000000103 /* AssistantPromptBuilder.swift */,
+				B00000000000000000000127 /* BilingualSpeechArbiter.swift */,
 				DC212F74005DAEAFE1921292 /* CorrectionPromptBuilder.swift */,
 				B00000000000000000000105 /* CaptionEnhancementPolicy.swift */,
 				A00000000000000000000104 /* GlobalHotKeyController.swift */,
@@ -511,6 +514,7 @@
 				A00000000000000000000060 /* StatusBarPopoverView.swift in Sources */,
 				A00000000000000000000061 /* LiveTranscriptionSession.swift in Sources */,
 				B0000000000000000000011A /* SpeechSampleProvenance.swift in Sources */,
+				B00000000000000000000126 /* BilingualSpeechArbiter.swift in Sources */,
 				A00000000000000000000086 /* UpdaterService.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -554,7 +558,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 45;
+				CURRENT_PROJECT_VERSION = 46;
 				COREML_CODEGEN_LANGUAGE = None;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
@@ -564,7 +568,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 0.3.41;
+				MARKETING_VERSION = 0.3.42;
 				ONLY_ACTIVE_ARCH = YES;
 				PRODUCT_BUNDLE_IDENTIFIER = com.franklioxygen.v2s;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -584,7 +588,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 45;
+				CURRENT_PROJECT_VERSION = 46;
 				COREML_CODEGEN_LANGUAGE = None;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
@@ -594,7 +598,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 0.3.41;
+				MARKETING_VERSION = 0.3.42;
 				PRODUCT_BUNDLE_IDENTIFIER = com.franklioxygen.v2s;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;

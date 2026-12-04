@@ -793,6 +793,169 @@ import Testing
         #expect(await receiveFailingConnection.closeCount() == 1)
     }
 
+    @Test func geminiURLsDoNotEmitEmptyLeadingQuerySeparator() async throws {
+        let payload = Data("""
+        {"candidates":[{"content":{"parts":[{"text":"gemini text"}]}}]}
+        """.utf8)
+
+        let cleanTransport = StubHTTPTransport(stubs: [.init(status: 200, data: payload)])
+        let cleanClient = OpenAIResponsesClient(
+            apiKey: "test-placeholder-key",
+            baseURLString: "https://generativelanguage.googleapis.com/v1beta",
+            model: "gemini-2.5-flash",
+            transport: cleanTransport
+        )
+
+        _ = try await cleanClient.respond(instructions: "System", prompt: "Question", screenshotPNGData: nil)
+        let cleanRequest = try #require(await cleanTransport.firstRequest())
+        let cleanURL = try #require(cleanRequest.url)
+
+        #expect(cleanURL.absoluteString == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=test-placeholder-key")
+        #expect(cleanURL.query?.hasPrefix("&") == false)
+        #expect(cleanURL.absoluteString.contains("?&") == false)
+
+        let existingQueryTransport = StubHTTPTransport(stubs: [.init(status: 200, data: payload)])
+        let existingQueryClient = OpenAIResponsesClient(
+            apiKey: "test-placeholder-key",
+            baseURLString: "https://generativelanguage.googleapis.com/v1beta?foo=bar&key=old",
+            model: "gemini-2.5-flash",
+            transport: existingQueryTransport
+        )
+
+        _ = try await existingQueryClient.respond(instructions: "System", prompt: "Question", screenshotPNGData: nil)
+        let existingQueryRequest = try #require(await existingQueryTransport.firstRequest())
+        let existingQueryURL = try #require(existingQueryRequest.url)
+        let components = try #require(URLComponents(url: existingQueryURL, resolvingAgainstBaseURL: false))
+        let queryItems = components.queryItems ?? []
+
+        #expect(existingQueryURL.query?.hasPrefix("&") == false)
+        #expect(existingQueryURL.absoluteString.contains("?&") == false)
+        #expect(queryItems.first { $0.name == "foo" }?.value == "bar")
+        #expect(queryItems.filter { $0.name == "key" }.map(\.value) == ["test-placeholder-key"])
+    }
+
+    @Test func geminiGenerateContentURLStripsLeadingModelsPrefix() async throws {
+        let payload = Data("""
+        {"candidates":[{"content":{"parts":[{"text":"gemini text"}]}}]}
+        """.utf8)
+        let transport = StubHTTPTransport(stubs: [.init(status: 200, data: payload)])
+        let client = OpenAIResponsesClient(
+            apiKey: "test-placeholder-key",
+            baseURLString: "https://generativelanguage.googleapis.com/v1beta",
+            model: "models/gemini-2.5-flash",
+            transport: transport
+        )
+
+        _ = try await client.respond(instructions: "System", prompt: "Question", screenshotPNGData: nil)
+        let request = try #require(await transport.firstRequest())
+        let url = try #require(request.url)
+
+        #expect(url.path == "/v1beta/models/gemini-2.5-flash:generateContent")
+        #expect(url.absoluteString.contains("models%2F") == false)
+    }
+
+    @Test func http413OrPayloadTooLargeWithScreenshotMapsToImageUnsupported() async {
+        let cases: [(status: Int, data: Data)] = [
+            (413, Data("{}".utf8)),
+            (400, Data("{\"error\":{\"message\":\"Request payload size exceeds limit\"}}".utf8)),
+        ]
+
+        for testCase in cases {
+            let transport = StubHTTPTransport(stubs: [.init(status: testCase.status, data: testCase.data)])
+            let client = OpenAIResponsesClient(
+                apiKey: "test-placeholder-key",
+                baseURLString: "https://example.invalid/v1",
+                model: "gpt-test",
+                transport: transport
+            )
+
+            do {
+                _ = try await client.respond(instructions: "System", prompt: "Question", screenshotPNGData: Data([1]))
+                Issue.record("Expected imageUnsupported for status \(testCase.status)")
+            } catch let error as OpenAIResponsesClient.ClientError {
+                guard case .imageUnsupported = error else {
+                    Issue.record("Expected imageUnsupported for status \(testCase.status), got \(error)")
+                    continue
+                }
+            } catch {
+                Issue.record("Expected ClientError, got \(error)")
+            }
+        }
+    }
+
+    @Test func geminiThinkingResponseSkipsThoughtPartsAndHandlesMissingPartsGracefully() async throws {
+        let thinkingPayload = Data("""
+        {"candidates":[{"content":{"parts":[{"thought":true,"text":"internal chain"},{"text":"Final answer"}]}}]}
+        """.utf8)
+        let thoughtOnlyPayload = Data("""
+        {"candidates":[{"content":{"parts":[{"thought":true,"text":"only thinking"}]}}]}
+        """.utf8)
+        let missingPartsPayload = Data("""
+        {"candidates":[{"content":{},"finishReason":"MAX_TOKENS"}]}
+        """.utf8)
+
+        let transport = StubHTTPTransport(stubs: [
+            .init(status: 200, data: thinkingPayload),
+            .init(status: 200, data: thoughtOnlyPayload),
+            .init(status: 200, data: missingPartsPayload),
+        ])
+        let client = OpenAIResponsesClient(
+            apiKey: "test-placeholder-key",
+            baseURLString: "https://generativelanguage.googleapis.com/v1beta",
+            model: "gemini-2.5-flash",
+            transport: transport
+        )
+
+        let thinkingResponse = try await client.respond(instructions: "System", prompt: "Question", screenshotPNGData: nil)
+        #expect(thinkingResponse == .init(text: "Final answer", imageWasSent: false))
+
+        await #expect(throws: OpenAIResponsesClient.ClientError.invalidResponse) {
+            try await client.respond(instructions: "System", prompt: "Question", screenshotPNGData: nil)
+        }
+
+        await #expect(throws: OpenAIResponsesClient.ClientError.invalidResponse) {
+            try await client.respond(instructions: "System", prompt: "Question", screenshotPNGData: nil)
+        }
+    }
+
+    @Test func openAIReasoningModelsEncodeMaxCompletionTokensInsteadOfMaxTokens() async throws {
+        let structuredPayload = Data("""
+        {"choices":[{"message":{"content":[{"type":"text","text":"Structured reply"}]}}]}
+        """.utf8)
+
+        for model in ["gpt-5", "o3"] {
+            let transport = StubHTTPTransport(stubs: [.init(status: 200, data: structuredPayload)])
+            let client = OpenAIResponsesClient(
+                apiKey: "test-placeholder-key",
+                baseURLString: "https://example.invalid/v1",
+                model: model,
+                transport: transport
+            )
+
+            let response = try await client.respond(instructions: "System", prompt: "Question", screenshotPNGData: nil)
+            let body = try requestBody(await transport.firstRequest())
+
+            #expect(body["max_completion_tokens"] as? Int == 900)
+            #expect(body["max_tokens"] == nil)
+            #expect(response == .init(text: "Structured reply", imageWasSent: false))
+        }
+
+        let standardTransport = StubHTTPTransport(stubs: [.init(status: 200, data: structuredPayload)])
+        let standardClient = OpenAIResponsesClient(
+            apiKey: "test-placeholder-key",
+            baseURLString: "https://example.invalid/v1",
+            model: "gpt-4o",
+            transport: standardTransport
+        )
+
+        let standardResponse = try await standardClient.respond(instructions: "System", prompt: "Question", screenshotPNGData: nil)
+        let standardBody = try requestBody(await standardTransport.firstRequest())
+
+        #expect(standardBody["max_tokens"] as? Int == 900)
+        #expect(standardBody["max_completion_tokens"] == nil)
+        #expect(standardResponse == .init(text: "Structured reply", imageWasSent: false))
+    }
+
     private func chatResponse(_ text: String) -> Data {
         Data("{\"choices\":[{\"message\":{\"content\":\"\(text)\"}}]}".utf8)
     }

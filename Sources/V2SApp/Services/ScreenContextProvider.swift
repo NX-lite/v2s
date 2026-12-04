@@ -11,12 +11,32 @@ enum ScreenCaptureOutcome: Equatable, Sendable {
     case failed
 }
 
+enum ScreenCaptureImageOutcome: Sendable {
+    case captured(fullImage: CGImage, pngData: Data)
+    case permissionNeeded
+    case failed
+}
+
 protocol ScreenCapturing: Sendable {
     func captureCurrentDisplayPNG() async -> ScreenCaptureOutcome
 }
 
+protocol ScreenImageCapturing: ScreenCapturing {
+    func captureCurrentDisplay() async -> ScreenCaptureImageOutcome
+}
+
 protocol TextRecognizing: Sendable {
     func recognizeText(from pngData: Data) async -> String?
+    func recognizeText(from cgImage: CGImage) async -> String?
+}
+
+extension TextRecognizing {
+    func recognizeText(from cgImage: CGImage) async -> String? {
+        guard let pngData = NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]) else {
+            return nil
+        }
+        return await recognizeText(from: pngData)
+    }
 }
 
 struct ScreenDescriptor: Equatable, Sendable {
@@ -127,22 +147,88 @@ struct ScreenContextProvider: Sendable {
     let recognizer: any TextRecognizing
 
     func current() async -> ScreenContext {
+        if let imageCapture = capture as? any ScreenImageCapturing {
+            switch await imageCapture.captureCurrentDisplay() {
+            case .captured(let fullImage, let pngData):
+                return await makeScreenContext(pngData: pngData) {
+                    await recognizer.recognizeText(from: fullImage)
+                }
+            case .permissionNeeded:
+                return ScreenContext(pngData: nil, ocrText: nil, status: .permissionNeeded)
+            case .failed:
+                return ScreenContext(pngData: nil, ocrText: nil, status: .captureFailed)
+            }
+        }
+
         switch await capture.captureCurrentDisplayPNG() {
         case .captured(let pngData):
-            guard let ocrText = await recognizer.recognizeText(from: pngData) else {
-                return ScreenContext(pngData: pngData, ocrText: nil, status: .ocrFailed)
+            return await makeScreenContext(pngData: pngData) {
+                await recognizer.recognizeText(from: pngData)
             }
-            return ScreenContext(pngData: pngData, ocrText: ocrText, status: .ready)
         case .permissionNeeded:
             return ScreenContext(pngData: nil, ocrText: nil, status: .permissionNeeded)
         case .failed:
             return ScreenContext(pngData: nil, ocrText: nil, status: .captureFailed)
         }
     }
+
+    private func makeScreenContext(
+        pngData: Data,
+        recognize: () async -> String?
+    ) async -> ScreenContext {
+        guard let ocrText = await recognize() else {
+            return ScreenContext(pngData: pngData, ocrText: nil, status: .ocrFailed)
+        }
+        return ScreenContext(pngData: pngData, ocrText: ocrText, status: .ready)
+    }
 }
 
-struct SystemScreenCapturer: ScreenCapturing {
+struct SystemScreenCapturer: ScreenImageCapturing {
+    static let screenshotMaxLongestEdge = 1600
+
+    static func downscaledImage(_ image: CGImage, maxLongestEdge: Int = screenshotMaxLongestEdge) -> CGImage {
+        let width = image.width
+        let height = image.height
+        let longestEdge = max(width, height)
+        guard maxLongestEdge > 0, longestEdge > maxLongestEdge, width > 0, height > 0 else {
+            return image
+        }
+
+        let scale = Double(maxLongestEdge) / Double(longestEdge)
+        let targetWidth = max(1, Int((Double(width) * scale).rounded()))
+        let targetHeight = max(1, Int((Double(height) * scale).rounded()))
+
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let context = CGContext(
+            data: nil,
+            width: targetWidth,
+            height: targetHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return image
+        }
+
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+        return context.makeImage() ?? image
+    }
+
     func captureCurrentDisplayPNG() async -> ScreenCaptureOutcome {
+        switch await captureCurrentDisplay() {
+        case .captured(_, let pngData):
+            return .captured(pngData)
+        case .permissionNeeded:
+            return .permissionNeeded
+        case .failed:
+            return .failed
+        }
+    }
+
+    func captureCurrentDisplay() async -> ScreenCaptureImageOutcome {
         guard CGPreflightScreenCaptureAccess() else {
             guard CGRequestScreenCaptureAccess() else {
                 return .permissionNeeded
@@ -178,10 +264,12 @@ struct SystemScreenCapturer: ScreenCapturing {
                 contentFilter: SCContentFilter(display: display, excludingWindows: []),
                 configuration: configuration
             )
-            guard let pngData = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
+            // Keep Retina resolution for OCR while bounding the PNG payload sent to vision models.
+            let screenshotImage = Self.downscaledImage(image, maxLongestEdge: Self.screenshotMaxLongestEdge)
+            guard let pngData = NSBitmapImageRep(cgImage: screenshotImage).representation(using: .png, properties: [:]) else {
                 return .failed
             }
-            return .captured(pngData)
+            return .captured(fullImage: image, pngData: pngData)
         } catch {
             return .failed
         }
@@ -214,15 +302,31 @@ private struct ScreenSelection: Sendable {
 
 struct VisionTextRecognizer: TextRecognizing {
     func recognizeText(from pngData: Data) async -> String? {
-        await Task.detached(priority: .userInitiated) {
+        await recognizeText {
             guard let image = CIImage(data: pngData) else { return nil }
+            return VNImageRequestHandler(ciImage: image, options: [:])
+        }
+    }
+
+    func recognizeText(from cgImage: CGImage) async -> String? {
+        await recognizeText {
+            VNImageRequestHandler(cgImage: cgImage, options: [:])
+        }
+    }
+
+    private func recognizeText(
+        makeHandler: @Sendable @escaping () -> VNImageRequestHandler?
+    ) async -> String? {
+        await Task.detached(priority: .userInitiated) {
+            guard let handler = makeHandler() else { return nil }
 
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = .accurate
             request.usesLanguageCorrection = true
+            request.automaticallyDetectsLanguage = true
 
             do {
-                try VNImageRequestHandler(ciImage: image, options: [:]).perform([request])
+                try handler.perform([request])
                 guard let observations = request.results else {
                     return nil
                 }
