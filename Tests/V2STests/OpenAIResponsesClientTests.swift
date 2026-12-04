@@ -933,9 +933,11 @@ import Testing
             )
 
             let response = try await client.respond(instructions: "System", prompt: "Question", screenshotPNGData: nil)
-            let body = try requestBody(await transport.firstRequest())
+            let request = try #require(await transport.firstRequest())
+            let body = try requestBody(request)
 
-            #expect(body["max_completion_tokens"] as? Int == 900)
+            #expect(request.timeoutInterval == 120)
+            #expect(body["max_completion_tokens"] as? Int == 4096)
             #expect(body["max_tokens"] == nil)
             #expect(response == .init(text: "Structured reply", imageWasSent: false))
         }
@@ -949,11 +951,93 @@ import Testing
         )
 
         let standardResponse = try await standardClient.respond(instructions: "System", prompt: "Question", screenshotPNGData: nil)
-        let standardBody = try requestBody(await standardTransport.firstRequest())
+        let standardRequest = try #require(await standardTransport.firstRequest())
+        let standardBody = try requestBody(standardRequest)
 
-        #expect(standardBody["max_tokens"] as? Int == 900)
+        #expect(standardRequest.timeoutInterval == 120)
+        #expect(standardBody["max_tokens"] as? Int == 4096)
         #expect(standardBody["max_completion_tokens"] == nil)
         #expect(standardResponse == .init(text: "Structured reply", imageWasSent: false))
+    }
+
+    @Test func openAIResponsesEndpointSends4096MaxOutputTokensAnd120SecondTimeout() async throws {
+        let payload = Data("""
+        {"output":[{"content":[{"type":"output_text","text":"response text"}]}]}
+        """.utf8)
+        let transport = StubHTTPTransport(stubs: [.init(status: 200, data: payload)])
+        let client = OpenAIResponsesClient(
+            apiKey: "test-placeholder-key",
+            baseURLString: "https://example.invalid/v1/responses",
+            model: "gpt-5",
+            transport: transport
+        )
+
+        let response = try await client.respond(instructions: "System", prompt: "Question", screenshotPNGData: nil)
+        let request = try #require(await transport.firstRequest())
+        let body = try requestBody(request)
+
+        #expect(request.timeoutInterval == 120)
+        #expect(body["max_output_tokens"] as? Int == 4096)
+        #expect(response == .init(text: "response text", imageWasSent: false))
+    }
+
+    @Test func http200ErrorEnvelopeThrowsRedactedHTTPError() async {
+        let secretKey = "secret-api-key-value"
+        let plainErrorData = Data(#"{"error":{"message":"Upstream search failed"}}"#.utf8)
+        let leakyErrorData = Data(#"{"error":{"message":"Upstream search failed for secret-api-key-value"}}"#.utf8)
+
+        for baseURL in [
+            "https://example.invalid/v1",
+            "https://example.invalid/v1/responses",
+            "https://generativelanguage.googleapis.com/v1beta",
+        ] {
+            let transport = StubHTTPTransport(stubs: [
+                .init(status: 200, data: plainErrorData),
+                .init(status: 200, data: leakyErrorData),
+            ])
+            let client = OpenAIResponsesClient(
+                apiKey: secretKey,
+                baseURLString: baseURL,
+                model: "gpt-4o",
+                transport: transport
+            )
+
+            await #expect(throws: OpenAIResponsesClient.ClientError.http(status: 200, message: "Upstream search failed")) {
+                try await client.respond(instructions: "System", prompt: "Question", screenshotPNGData: nil)
+            }
+            await #expect(throws: OpenAIResponsesClient.ClientError.http(status: 200, message: "Upstream search failed for [redacted]")) {
+                try await client.respond(instructions: "System", prompt: "Question", screenshotPNGData: nil)
+            }
+        }
+    }
+
+    @Test func responsePayloadsDecodeTopLevelOutputTextAndDeltaContentFallbacks() async throws {
+        let responsesTopLevel = Data(#"{"output_text":"  top-level fallback  "}"#.utf8)
+        let responsesEmptyOutput = Data(#"{"output":[],"output_text":"empty-output fallback"}"#.utf8)
+        let responsesTransport = StubHTTPTransport(stubs: [
+            .init(status: 200, data: responsesTopLevel),
+            .init(status: 200, data: responsesEmptyOutput),
+        ])
+        let responsesClient = OpenAIResponsesClient(
+            apiKey: "test-placeholder-key",
+            baseURLString: "https://example.invalid/v1/responses",
+            model: "gpt-5",
+            transport: responsesTransport
+        )
+
+        #expect(try await responsesClient.respond(instructions: "System", prompt: "Q1", screenshotPNGData: nil) == .init(text: "top-level fallback", imageWasSent: false))
+        #expect(try await responsesClient.respond(instructions: "System", prompt: "Q2", screenshotPNGData: nil) == .init(text: "empty-output fallback", imageWasSent: false))
+
+        let chatDelta = Data(#"{"choices":[{"delta":{"content":"  delta reply  "}}]}"#.utf8)
+        let chatTransport = StubHTTPTransport(stubs: [.init(status: 200, data: chatDelta)])
+        let chatClient = OpenAIResponsesClient(
+            apiKey: "test-placeholder-key",
+            baseURLString: "https://example.invalid/v1",
+            model: "gpt-4o",
+            transport: chatTransport
+        )
+
+        #expect(try await chatClient.respond(instructions: "System", prompt: "Q3", screenshotPNGData: nil) == .init(text: "delta reply", imageWasSent: false))
     }
 
     private func chatResponse(_ text: String) -> Data {

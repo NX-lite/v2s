@@ -233,14 +233,19 @@ struct OpenAIResponsesClient: Sendable {
             sentMedia: sentMedia,
             sensitiveMediaValues: mediaValues
         )
-        let text: String
-        switch endpoint {
-        case .chat:
-            text = try Self.decode(ChatCompletionPayload.self, from: data).outputText
-        case .responses:
-            text = try Self.decode(ResponsesPayload.self, from: data).outputText
+        let text = try decodeTextResponse(
+            data: data,
+            apiKey: apiKey,
+            sentMedia: sentMedia,
+            sensitiveMediaValues: mediaValues
+        ) {
+            switch endpoint {
+            case .chat:
+                try Self.decode(ChatCompletionPayload.self, from: data).outputText
+            case .responses:
+                try Self.decode(ResponsesPayload.self, from: data).outputText
+            }
         }
-        guard !text.isEmpty else { throw ClientError.invalidResponse }
         return Response(text: text, imageWasSent: screenshotPNGData != nil)
     }
 
@@ -269,8 +274,14 @@ struct OpenAIResponsesClient: Sendable {
             sentMedia: sentMedia,
             sensitiveMediaValues: mediaValues
         )
-        let text = try Self.decode(GeminiGenerateContentPayload.self, from: data).outputText
-        guard !text.isEmpty else { throw ClientError.invalidResponse }
+        let text = try decodeTextResponse(
+            data: data,
+            apiKey: apiKey,
+            sentMedia: sentMedia,
+            sensitiveMediaValues: mediaValues
+        ) {
+            try Self.decode(GeminiGenerateContentPayload.self, from: data).outputText
+        }
         return Response(text: text, imageWasSent: screenshotPNGData != nil)
     }
 
@@ -469,7 +480,7 @@ struct OpenAIResponsesClient: Sendable {
         let body = ChatCompletionRequest(
             model: model,
             messages: [.init(role: "system", content: .text(instructions)), .init(role: "user", content: content)],
-            maxTokens: 900
+            maxTokens: 4096
         )
         return try jsonRequest(url: url, method: "POST", authorization: apiKey, body: body)
     }
@@ -494,7 +505,7 @@ struct OpenAIResponsesClient: Sendable {
             model: model,
             instructions: instructions,
             input: [.init(role: "user", content: content)],
-            maxOutputTokens: 900
+            maxOutputTokens: 4096
         )
         return try jsonRequest(url: url, method: "POST", authorization: apiKey, body: body)
     }
@@ -504,6 +515,7 @@ struct OpenAIResponsesClient: Sendable {
     ) throws -> URLRequest {
         var request = URLRequest(url: url)
         request.httpMethod = method
+        request.timeoutInterval = 120
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let authorization {
             request.setValue("Bearer \(authorization)", forHTTPHeaderField: "Authorization")
@@ -538,6 +550,27 @@ struct OpenAIResponsesClient: Sendable {
             throw Self.capabilityOrHTTPError(status: response.statusCode, message: message, sentMedia: sentMedia)
         }
         return data
+    }
+
+    private func decodeTextResponse(
+        data: Data,
+        apiKey: String,
+        sentMedia: SentMediaKind,
+        sensitiveMediaValues: [String],
+        decode: () throws -> String
+    ) throws -> String {
+        if let text = try? decode(), !text.isEmpty {
+            return text
+        }
+        // Some OpenAI-compatible proxies return HTTP 200 with a JSON error envelope instead of choices/output.
+        if let errorMessage = Self.sanitizedErrorMessage(
+            from: data,
+            apiKey: apiKey,
+            sensitiveMediaValues: sensitiveMediaValues
+        ) {
+            throw Self.capabilityOrHTTPError(status: 200, message: errorMessage, sentMedia: sentMedia)
+        }
+        throw ClientError.invalidResponse
     }
 
     private enum RequestEndpoint {
@@ -1070,7 +1103,10 @@ private struct GeminiPart: Encodable {
 }
 
 private struct ChatCompletionPayload: Decodable {
-    struct Choice: Decodable { let message: Message }
+    struct Choice: Decodable {
+        let message: Message?
+        let delta: Message?
+    }
     struct ContentPart: Decodable { let text: String? }
     struct Message: Decodable {
         let content: String
@@ -1095,24 +1131,38 @@ private struct ChatCompletionPayload: Decodable {
             content = parts.compactMap(\.text).joined(separator: "\n")
         }
     }
-    let choices: [Choice]
+    let choices: [Choice]?
 
     var outputText: String {
-        choices.first?.message.content.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard let first = choices?.first else { return "" }
+        if let messageText = first.message?.content.trimmingCharacters(in: .whitespacesAndNewlines), !messageText.isEmpty {
+            return messageText
+        }
+        return first.delta?.content.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 }
 
 private struct ResponsesPayload: Decodable {
-    struct Output: Decodable { let content: [Content]? }
+    struct OutputItem: Decodable { let content: [Content]? }
     struct Content: Decodable { let type: String; let text: String? }
-    let output: [Output]
+    let output: [OutputItem]?
+    let outputTextFallback: String?
+
+    enum CodingKeys: String, CodingKey {
+        case output
+        case outputTextFallback = "output_text"
+    }
 
     var outputText: String {
-        output.flatMap { $0.content ?? [] }
+        let joined = (output ?? []).flatMap { $0.content ?? [] }
             .filter { $0.type == "output_text" }
             .compactMap(\.text)
             .joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !joined.isEmpty {
+            return joined
+        }
+        return outputTextFallback?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 }
 
